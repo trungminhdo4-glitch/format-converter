@@ -1,0 +1,20 @@
+{
+  "base": "f4f6f03810327c45a516ed63545759d75aaaa22e",
+  "cases": {
+    "invalid-json": {
+      "family": "input-validation",
+      "reference": "4e300cd5634ff0ea0ba02aad13abd411a8d82724",
+      "regression": "test_invalid_json_preserves_existing_output",
+      "objective": "Return input-error exit 2 for malformed or non-UTF-8 JSON and preserve any existing output.",
+      "review": "Check JSON syntax errors and decoding errors separately. Check for tracebacks, useful diagnostics and output preservation."
+    },
+    "xlsx-cell-length": {
+      "family": "data-integrity",
+      "reference": "f844e77a91add738491f36dc080b34e48fcc799e",
+      "regression": "test_xlsx_export_rejects_oversized_text_without_replacing_output",
+      "guard": "test_xlsx_export_preserves_text_at_the_length_limit",
+      "objective": "Reject spreadsheet exports that would silently truncate text, preserving any existing output.",
+      "review": "Distinguish a parser failure from truncation during export. Check the exact length boundary, CSV and JSON, and whether overwrite preserves the original file on error."
+    }
+  }
+}
