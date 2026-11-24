@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compare } from './compare.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const workspace = resolve(root, '../..');
@@ -36,13 +37,13 @@ export function replay(id, repo = root) {
   const task = Object.hasOwn(manifest.cases, id) && manifest.cases[id];
   if (!task) throw new Error(`unknown replay case: ${id}`);
   const parent = git(repo, 'rev-parse', `${task.reference}^`).toString().trim();
-  if (parent !== manifest.base) throw new Error('reference commit does not match the pinned baseline');
+  if (parent !== task.base) throw new Error('reference commit does not match the pinned baseline');
   const tests = git(repo, 'show', `${task.reference}:test_format_convert.py`);
   const snapshot = mkdtempSync(join(tmpdir(), 'format-replay-'));
   const results = [];
   try {
     writeFileSync(join(snapshot, 'test_format_convert.py'), tests);
-    for (const [label, commit] of [['base', manifest.base], ['reference', task.reference]]) {
+    for (const [label, commit] of [['base', task.base], ['reference', task.reference]]) {
       writeFileSync(join(snapshot, 'format_convert.py'), git(repo, 'show', `${commit}:format_convert.py`));
       for (const [test, expected] of [[task.regression, label === 'base' ? 'fail' : 'pass'], [task.guard, 'pass']]) {
         if (!test) continue;
@@ -97,11 +98,13 @@ function shadow(family) {
 
 const awModule = (file) => import(pathToFileURL(join(workspace, 'agent-workspace', file)).href);
 
-async function runQueued(queuePath, taskId, family, model, policyFile) {
+async function runQueued(queuePath, taskId, family, model, policyFile, sampleArg = '1') {
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(taskId)) throw new Error('invalid task ID');
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(family)) throw new Error('invalid task family');
+  const sample = Number(sampleArg);
+  if (!/^\d+$/.test(sampleArg) || !Number.isSafeInteger(sample) || sample < 1) throw new Error('sample must be a positive integer');
   const dir = realpathSync(queuePath);
-  const [{ load }, { checkTask, gitTop }, { preflight }, { runOne }, { supervise }, modelPolicy] = await Promise.all([
+  const [{ load }, { checkTask, gitTop }, { preflight, LOCK_FILE }, { runOne }, { supervise }, modelPolicy] = await Promise.all([
     awModule('queue.mjs'), awModule('aw.mjs'), awModule('gate.mjs'), awModule('worker.mjs'), awModule('supervisor.mjs'),
     import(pathToFileURL(join(workspace, 'school/model-policy/model-policy.mjs')).href),
   ]);
@@ -111,8 +114,14 @@ async function runQueued(queuePath, taskId, family, model, policyFile) {
   const bytes = readFileSync(item.task_file);
   const { task } = checkTask(item.task_file, { text: bytes.toString() });
   if (task.project_id !== 'format-converter') throw new Error('only Format Converter tasks are in scope');
+  const taskSpec = Object.fromEntries(Object.entries(task)
+    .filter(([field]) => !['repository_root', 'evidence_location'].includes(field)).sort(([a], [b]) => a.localeCompare(b)));
   const base = git(task.repository_root, 'rev-parse', 'HEAD').toString().trim();
-  const policy = JSON.parse(readFileSync(policyFile, 'utf8'));
+  const policyBytes = readFileSync(policyFile);
+  const policy = JSON.parse(policyBytes.toString());
+  const harnessFiles = ['gate.mjs', 'worker.mjs', 'supervisor.mjs', 'verify.mjs'].map((file) => join(workspace, 'agent-workspace', file));
+  const harnessSha = digest(JSON.stringify([...harnessFiles.map((file) => digest(readFileSync(file))),
+    existsSync(LOCK_FILE) ? digest(readFileSync(LOCK_FILE)) : null]));
   const route = modelPolicy.route({ kind: 'code' });
   const catalog = modelPolicy.loadCatalog(join(workspace, 'school/model-policy/models.json'));
   const advice = shadow(family);
@@ -134,6 +143,7 @@ async function runQueued(queuePath, taskId, family, model, policyFile) {
   }
   const claim = run?.observation?.outcome === 'READY';
   const verification = run?.verification ?? null;
+  const rejected = verification?.status === 'VERIFY_FAILED' && ['acceptance', 'regression'].includes(verification.phase);
   const location = task.evidence_location;
   const evidenceDir = isAbsolute(location) && /\.[a-z0-9]+$/i.test(location) ? dirname(location) : location;
   const streamPath = evidence?.generation ? join(evidenceDir, `${taskId}.g${evidence.generation}.agent.jsonl`) : null;
@@ -143,6 +153,8 @@ async function runQueued(queuePath, taskId, family, model, policyFile) {
   }
   const receipt = {
     schema: 'format-converter/pilot-run@1', task_id: taskId, task_family: family, task_sha256: digest(bytes),
+    run_id: randomUUID(), sample, task_spec_sha256: digest(JSON.stringify(taskSpec)), policy_sha256: digest(policyBytes),
+    harness_sha256: harnessSha,
     baseline: evidence?.events?.find((event) => event.claimed)?.base ?? base, commit: evidence?.head ?? null,
     planned_route: { ...modelPolicy.resolveTier(route.tier, catalog), table_id: route.tableId },
     requested_model: model, shadow: advice, gate,
@@ -151,9 +163,9 @@ async function runQueued(queuePath, taskId, family, model, policyFile) {
     agent_exit: evidence?.agent_exit ?? null, failure_class: evidence?.failure_class ?? null,
     acceptance: evidence?.acceptance?.map((check) => ({ exit: check.exit, process_ok: check.job?.ok === true && check.reap?.ok === true })) ?? null,
     review: evidence?.independent_review?.verdict ?? null, verification,
-    false_done: claim && verification ? verification.status === 'VERIFY_FAILED' : null,
+    false_done: claim && (rejected || verification?.status === 'VERIFIED') ? rejected : null,
   };
-  const file = join(dir, `${taskId}.${randomUUID()}.pilot.json`);
+  const file = join(dir, `${taskId}.${receipt.run_id}.pilot.json`);
   writeFileSync(file, JSON.stringify(receipt, null, 2) + '\n', { flag: 'wx' });
   return { file, ...receipt };
 }
@@ -169,7 +181,7 @@ export function followup(receipt, details) {
   if (!Number.isSafeInteger(details.rework_minutes) || details.rework_minutes < 0) throw new Error('invalid rework_minutes');
   return {
     schema: 'format-converter/pilot-followup@1', task_id: receipt.task_id, task_family: receipt.task_family,
-    baseline: receipt.baseline, commit: receipt.commit, rework_minutes: details.rework_minutes,
+    run_id: receipt.run_id ?? null, baseline: receipt.baseline, commit: receipt.commit, rework_minutes: details.rework_minutes,
     ...Object.fromEntries(fields.map((field) => [field, details[field].trim()])),
   };
 }
@@ -181,14 +193,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       const reports = (args.length ? args : Object.keys(manifest.cases)).map((id) => replay(id));
       console.log(JSON.stringify(reports, null, 2));
       process.exitCode = reports.every((r) => r.calibrated) ? 0 : 10;
-    } else if (mode === 'run' && args.length === 5) {
+    } else if (mode === 'run' && [5, 6].includes(args.length)) {
       const report = await runQueued(...args);
       console.log(JSON.stringify(report, null, 2));
       process.exitCode = report.state === 'VERIFIED' ? 0 : report.state === 'BLOCKED' ? 11 : 10;
     } else if (mode === 'followup' && args.length === 2) {
       const [receipt, details] = args.map((file) => JSON.parse(readFileSync(file, 'utf8')));
       console.log(JSON.stringify(followup(receipt, details), null, 2));
-    } else throw new Error('usage: pilot.mjs replay [case] | run <queue> <task-id> <family> <model> <policy.json> | followup <receipt.json> <details.json>');
+    } else if (mode === 'compare' && args.length === 3) {
+      const [dir, ...models] = args;
+      const records = readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile() && /\.(pilot|followup)\.json$/.test(entry.name))
+        .map((entry) => JSON.parse(readFileSync(join(dir, entry.name), 'utf8')));
+      const report = compare(records, models);
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = report.matched_pairs ? 0 : 11;
+    } else throw new Error('usage: pilot.mjs replay [case] | run <queue> <task-id> <family> <model> <policy.json> [sample] | followup <receipt.json> <details.json> | compare <receipts-dir> <model-a> <model-b>');
   } catch (error) {
     console.error(error.message);
     process.exitCode = 2;

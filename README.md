@@ -49,7 +49,7 @@ python-docx 1.2.0, Pillow 12.3.0, pypdf 6.20.1. No network access.
 python -m unittest discover -s . -p "test_*.py"   # offline
 ```
 
-The [quality pilot](pilot/README.md) replays two historical regressions and
+The [quality pilot](pilot/README.md) replays historical regressions and
 records independent verification for queued agent changes.
 
 ## License
