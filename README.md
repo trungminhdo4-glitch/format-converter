@@ -28,6 +28,12 @@ the header line outside quotes (tie: `,`). UTF-16 CSV ("Unicode-Text") is refuse
 exit code 2 — save as "CSV UTF-8". Cell values stay text (`12,50` is not converted).
 In XLSX output, strings from CSV and JSON are stored as literal text, including
 values such as `=1+2` and `#N/A`. JSON numbers remain numeric.
+JSON table input must be an object or an array of objects (one record per row).
+Top-level scalars and arrays containing scalar or null rows are refused with
+exit code 2 instead of silently dropping or duplicating their values. Failed
+conversion preserves any existing destination, including with `--overwrite`.
+Nonfinite JSON numbers (`NaN`, `Infinity`, `-Infinity`, or overflowing exponents
+such as `1e999`) are refused at every nesting level before committing output.
 
 `--list-sheets` prints a JSON array of worksheet names in workbook order.
 Pass a name to `--sheet` to select that worksheet. XLSX-to-CSV export writes

@@ -22,6 +22,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -156,14 +157,24 @@ def worksheet_rows(path: Path, sheet: str | None):
         yield worksheet.iter_rows(values_only=True)
 
 
+def finite_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        fail("JSON-Tabelle enthaelt eine nicht endliche Zahl (NaN, Infinity oder Zahlenueberlauf)")
+    return value
+
+
 def read_table(path, suffix, sheet=None):
     if suffix == ".csv":
         text = read_csv_text(path)
         rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=csv_delimiter(text)))
         return rows[0] if rows else [], rows[1:]
     if suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"),
+                          parse_float=finite_json_float, parse_constant=finite_json_float)
         items = data if isinstance(data, list) else [data]
+        if not all(isinstance(item, dict) for item in items):
+            fail("JSON-Tabelle erwartet ein Objekt oder eine Liste von Objekten; andere Werte wuerden verloren gehen")
         keys = []
         for item in items:
             if isinstance(item, dict):

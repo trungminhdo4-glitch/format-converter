@@ -212,8 +212,10 @@ class FormatConvertTests(unittest.TestCase):
         import openpyxl
         src = self.d / "j.xlsx"
         wb = openpyxl.Workbook()
-        wb.active.append(["n", "w"])
-        wb.active.append(["a", 1])
+        ws = wb.active
+        assert ws is not None
+        ws.append(["n", "w"])
+        ws.append(["a", 1])
         wb.save(str(src))
         pdf = self.d / "j.pdf"
         self.assertEqual(run(str(src), "-o", str(pdf)).returncode, 0)
@@ -250,8 +252,10 @@ class FormatConvertTests(unittest.TestCase):
         import openpyxl
         src = self.d / "m.xlsx"
         wb = openpyxl.Workbook()
-        wb.active.title = "Erstes"
-        wb.active.append(["x"])
+        ws = wb.active
+        assert ws is not None
+        ws.title = "Erstes"
+        ws.append(["x"])
         ws2 = wb.create_sheet("Zweites")
         ws2.append(["n", "w"])
         ws2.append(["a", 1])
@@ -364,6 +368,73 @@ class FormatConvertTests(unittest.TestCase):
         p = run(str(src), "-o", str(out))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("| erst a; dann b |", out.read_text(encoding="utf-8"))
+
+
+class JsonTableShapeTests(unittest.TestCase):
+    def test_json_non_record_rows_fail_without_partial_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, payload in enumerate(([1, 2, 3], [{"a": 1}, 2], "text", None, True, 5, [{"a": 1}, None])):
+                with self.subTest(payload=payload):
+                    source = root / f"invalid-{index}.json"
+                    source.write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"invalid-{index}.md"
+                    result = run(str(source), "-o", str(output))
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Objekt", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(output.exists())
+            self.assertTrue(all(path.suffix == ".json" for path in root.iterdir()))
+
+    def test_json_invalid_shape_preserves_existing_targets_on_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "mixed.json"
+            source.write_text('[{"name":"Ada"},"discarded"]', encoding="utf-8")
+            for suffix in (".md", ".txt", ".xlsx"):
+                with self.subTest(suffix=suffix):
+                    output = root / ("existing" + suffix)
+                    output.write_bytes(b"existing destination must survive")
+                    result = run(str(source), "-o", str(output), "--overwrite")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(output.read_bytes(), b"existing destination must survive")
+
+    def test_json_single_record_and_record_list_still_convert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, payload in enumerate(({"name": "Ada", "score": 1}, [{"name": "Ada", "score": 1}, {"name": "Lin"}])):
+                with self.subTest(payload=payload):
+                    source = root / f"records-{index}.json"
+                    source.write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"records-{index}.md"
+                    result = run(str(source), "-o", str(output))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    text = output.read_text(encoding="utf-8")
+                    self.assertIn("| name | score |", text)
+                    self.assertIn("| Ada | 1 |", text)
+                    if isinstance(payload, list):
+                        self.assertIn("| Lin |  |", text)
+
+    def test_json_nonfinite_numbers_fail_at_any_depth_without_committing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+                for template in ('{"value":TOKEN}', '{"nested":{"values":[TOKEN]}}'):
+                    with self.subTest(token=token, template=template):
+                        source = root / "nonfinite.json"
+                        source.write_text(template.replace("TOKEN", token), encoding="utf-8")
+                        fresh = root / "fresh.xlsx"
+                        result = run(str(source), "-o", str(fresh))
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("nicht endliche Zahl", result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertFalse(fresh.exists())
+                        existing = root / "existing.md"
+                        existing.write_bytes(b"existing destination must survive")
+                        result = run(str(source), "-o", str(existing), "--overwrite")
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(existing.read_bytes(), b"existing destination must survive")
+                        self.assertEqual(set(root.iterdir()), {source, existing})
 
 
 if __name__ == "__main__":
