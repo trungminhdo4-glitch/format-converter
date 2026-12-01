@@ -24,6 +24,7 @@ import io
 import json
 import math
 import os
+import shutil
 import sys
 import tempfile
 from contextlib import closing, contextmanager
@@ -324,6 +325,14 @@ def _write_conversion(inputs, tmp, sheet):
     out_suf = tmp.suffix.lower()
     if out_suf == ".pdf" and all(s == ".pdf" for s in in_suf):
         pypdf = need("pypdf")
+        if len(srcs) == 1:
+            with srcs[0].open("rb") as source:
+                # Resolve the page tree before copying the original document bytes.
+                pypdf.PdfReader(source).get_num_pages()
+                source.seek(0)
+                with tmp.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
+            return
         writer = pypdf.PdfWriter()
         for s in srcs:
             for page in pypdf.PdfReader(str(s)).pages:
