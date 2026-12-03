@@ -7,8 +7,10 @@ Verwendung durch Agenten und Dashboard:
 
 Unterstuetzte Matrix (--list zeigt sie als JSON):
   .md/.txt/.html -> .pdf / .docx / .txt / .md
-  .csv/.json     -> .xlsx / .md / .txt
-  .xlsx          -> .csv / .md / .txt / .pdf
+  .csv           -> .xlsx / .json / .jsonl / .md / .txt / .pdf
+  .json          -> .xlsx / .csv / .jsonl / .md / .txt / .pdf
+  .jsonl         -> .xlsx / .csv / .json / .md / .txt / .pdf
+  .xlsx          -> .csv / .json / .jsonl / .md / .txt / .pdf
   .docx          -> .txt / .md / .pdf
   .png/.jpg/.jpeg-> .pdf (ein Bild pro Seite)
   .pdf + .pdf    -> .pdf (Merge, pypdf)
@@ -20,6 +22,8 @@ Keine Netzwerkzugriffe, keine Secrets, atomares Schreiben.
 """
 import argparse
 import csv
+import datetime as dt
+import decimal
 import io
 import json
 import math
@@ -48,9 +52,10 @@ MATRIX = {
     ".txt": [".pdf", ".docx", ".txt", ".md"],
     ".html": [".pdf", ".docx", ".txt", ".md"],
     ".htm": [".pdf", ".docx", ".txt", ".md"],
-    ".csv": [".xlsx", ".md", ".txt"],
-    ".json": [".xlsx", ".md", ".txt"],
-    ".xlsx": [".csv", ".md", ".txt", ".pdf"],
+    ".csv": [".xlsx", ".json", ".jsonl", ".md", ".txt", ".pdf"],
+    ".json": [".xlsx", ".csv", ".jsonl", ".md", ".txt", ".pdf"],
+    ".jsonl": [".xlsx", ".csv", ".json", ".md", ".txt", ".pdf"],
+    ".xlsx": [".csv", ".json", ".jsonl", ".md", ".txt", ".pdf"],
     ".docx": [".txt", ".md", ".pdf"],
     ".png": [".pdf"],
     ".jpg": [".pdf"],
@@ -170,13 +175,18 @@ def worksheet_rows(path: Path, sheet: str | None):
         yield worksheet.iter_rows(values_only=True)
 
 
-def read_table(path: Path, suffix, sheet=None):
-    if suffix == ".csv":
-        # Drop only the empty physical lines before the first record. Later
-        # blank records and line breaks inside quoted fields are data.
-        text = read_csv_text(path).lstrip("\r\n")
-        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=csv_delimiter(text)))
-        return rows[0] if rows else [], rows[1:]
+def _validate_flat_json_record(item: object, label: str) -> dict[str, object]:
+    if not isinstance(item, dict):
+        fail(f"{label} muss ein Objekt sein")
+    for value in item.values():
+        if isinstance(value, (dict, list)):
+            fail(f"{label} enthaelt einen verschachtelten Zellwert")
+        if isinstance(value, float) and not math.isfinite(value):
+            fail(f"{label} enthaelt eine nicht endliche Zahl")
+    return item
+
+
+def read_json_records(path: Path, suffix: str) -> list[dict[str, object]]:
     if suffix == ".json":
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -185,15 +195,92 @@ def read_table(path: Path, suffix, sheet=None):
         except json.JSONDecodeError as exc:
             fail(f"{path.name}: fehlerhaftes JSON (Zeile {exc.lineno}, Spalte {exc.colno})")
         items = data if isinstance(data, list) else [data]
-        keys = []
-        for row_number, item in enumerate(items, 1):
-            if not isinstance(item, dict):
-                fail(f"JSON: Datensatz {row_number} muss ein Objekt sein")
-            for key, value in item.items():
-                if isinstance(value, (dict, list)):
-                    fail(f"JSON: Datensatz {row_number} enthaelt einen verschachtelten Zellwert")
-                if isinstance(value, float) and not math.isfinite(value):
-                    fail(f"JSON: Datensatz {row_number} enthaelt eine nicht endliche Zahl")
+        return [
+            _validate_flat_json_record(item, f"JSON: Datensatz {row_number}")
+            for row_number, item in enumerate(items, 1)
+        ]
+    if suffix == ".jsonl":
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            fail(f"{path.name}: JSONL-Eingabe muss UTF-8 sein")
+        records: list[dict[str, object]] = []
+        for line_number, raw_line in enumerate(raw_text.splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            try:
+                item = json.loads(raw_line)
+            except json.JSONDecodeError as exc:
+                fail(f"{path.name}: fehlerhaftes JSONL (Zeile {line_number}, Spalte {exc.colno})")
+            records.append(_validate_flat_json_record(item, f"JSONL: Zeile {line_number}"))
+        return records
+    fail(f"kein JSON-Import fuer {suffix}")
+
+
+def _json_cell_value(value: object, row_number: int, column_name: str) -> object:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            fail(f"Nicht endliche Zahl in Zeile {row_number}, Spalte {column_name!r}")
+        return value
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        if not value.is_finite():
+            fail(f"Nicht endliche Zahl in Zeile {row_number}, Spalte {column_name!r}")
+        return str(value)
+    fail(
+        f"Nicht serialisierbarer Zellwert in Zeile {row_number}, "
+        f"Spalte {column_name!r}: {type(value).__name__}"
+    )
+
+
+def table_to_records(header: list[object], rows: list[list[object]]) -> list[dict[str, object]]:
+    if not header and not any(rows):
+        return []
+    if not header:
+        fail("Tabellen-Export nach JSON erfordert eine nicht-leere Kopfzeile")
+    columns: list[str] = []
+    seen: set[str] = set()
+    for col_index, raw_name in enumerate(header, 1):
+        name = "" if raw_name is None else str(raw_name)
+        if name == "":
+            fail(f"Leerer Spaltenname in Spalte {col_index}")
+        if name in seen:
+            fail(f"Doppelter Spaltenname in Spalte {col_index}: {name!r}")
+        seen.add(name)
+        columns.append(name)
+    records: list[dict[str, object]] = []
+    width = len(columns)
+    for row_number, row in enumerate(rows, 2):
+        if len(row) > width:
+            fail(
+                f"Tabellenzeile {row_number} hat mehr Spalten ({len(row)}) "
+                f"als die Kopfzeile ({width})"
+            )
+        padded = list(row) + [""] * (width - len(row))
+        records.append(
+            {
+                col_name: _json_cell_value(val, row_number, col_name)
+                for col_name, val in zip(columns, padded)
+            }
+        )
+    return records
+
+
+def read_table(path: Path, suffix, sheet=None):
+    if suffix == ".csv":
+        # Drop only the empty physical lines before the first record. Later
+        # blank records and line breaks inside quoted fields are data.
+        text = read_csv_text(path).lstrip("\r\n")
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=csv_delimiter(text)))
+        return rows[0] if rows else [], rows[1:]
+    if suffix in (".json", ".jsonl"):
+        items = read_json_records(path, suffix)
+        keys: list[str] = []
+        for item in items:
+            for key in item:
                 if key not in keys:
                     keys.append(key)
         return keys, [[r.get(k, "") for k in keys] for r in items]
@@ -381,7 +468,7 @@ def _write_conversion(inputs, tmp: Path, sheet):
     if out_suf == ".pdf":
         if suf in (".png", ".jpg", ".jpeg"):
             write_pdf_images(tmp, src.stem, [src])
-        elif suf in (".csv", ".json", ".xlsx"):
+        elif suf in (".csv", ".json", ".jsonl", ".xlsx"):
             header, rows = read_table(src, suf, sheet)
             write_pdf_table(tmp, src.stem, [str(h) for h in header], rows)
         else:
@@ -407,13 +494,41 @@ def _write_conversion(inputs, tmp: Path, sheet):
     elif out_suf == ".docx":
         write_docx(tmp, read_text_input(src, suf))
     elif out_suf == ".csv":
-        with (
-            worksheet_rows(src, sheet) as rows,
-            tmp.open("w", encoding="utf-8", newline="") as stream,
-        ):
-            csv.writer(stream).writerows(rows)
+        if suf == ".xlsx":
+            with (
+                worksheet_rows(src, sheet) as rows,
+                tmp.open("w", encoding="utf-8", newline="") as stream,
+            ):
+                csv.writer(stream).writerows(rows)
+        else:
+            header, rows = read_table(src, suf, sheet)
+            with tmp.open("w", encoding="utf-8", newline="") as stream:
+                if header:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    writer.writerows(rows)
+    elif out_suf in (".json", ".jsonl"):
+        if suf in (".json", ".jsonl"):
+            records = read_json_records(src, suf)
+        else:
+            header, rows = read_table(src, suf, sheet)
+            records = table_to_records(header, rows)
+        if out_suf == ".json":
+            _ = tmp.write_text(
+                json.dumps(records, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            lines = [
+                json.dumps(record, ensure_ascii=False, allow_nan=False)
+                for record in records
+            ]
+            _ = tmp.write_text(
+                ("\n".join(lines) + "\n") if lines else "",
+                encoding="utf-8",
+            )
     else:
-        if suf in (".csv", ".json", ".xlsx"):
+        if suf in (".csv", ".json", ".jsonl", ".xlsx"):
             header, rows = read_table(src, suf, sheet)
             _ = tmp.write_text(
                 table_to_markdown(header, rows, escape_cells=out_suf == ".md"),
