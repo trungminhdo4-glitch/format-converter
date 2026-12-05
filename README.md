@@ -16,8 +16,10 @@ python format_convert.py Mappe.xlsx -o Daten.csv --sheet "Daten 2026"
 |---|---|
 | `.md` / `.txt` | `.pdf`, `.docx`, `.txt`, `.md` |
 | `.html` / `.htm` | `.pdf`, `.docx`, `.txt`, `.md` (text extraction) |
-| `.csv` / `.json` | `.xlsx`, `.md`, `.txt` |
-| `.xlsx` | `.csv`, `.md`, `.txt`, `.pdf` (`--sheet` selects a sheet, default: active) |
+| `.csv` | `.xlsx`, `.json`, `.jsonl`, `.md`, `.txt`, `.pdf` |
+| `.json` | `.xlsx`, `.csv`, `.jsonl`, `.md`, `.txt`, `.pdf` |
+| `.jsonl` | `.xlsx`, `.csv`, `.json`, `.md`, `.txt`, `.pdf` |
+| `.xlsx` | `.csv`, `.json`, `.jsonl`, `.md`, `.txt`, `.pdf` (`--sheet` selects a sheet, default: active) |
 | `.docx` | `.txt`, `.md`, `.pdf` (text + headings; complex layout is not preserved) |
 | `.png` / `.jpg` | `.pdf` (one image per page) |
 | `.pdf` + `.pdf` | `.pdf` (merge; single `.pdf` → `.pdf` copies) |
@@ -32,12 +34,20 @@ values such as `=1+2` and `#N/A`. JSON numbers remain numeric.
 An XLSX export with text longer than 32,767 characters in a cell fails with
 exit code 2 and reports the affected cell. Any existing output remains intact.
 
-JSON input must be an object or an array of objects with flat cell values:
-strings, finite numbers, booleans, or `null`. For example,
+JSON input (`.json`) must be an object or an array of objects with flat cell values:
+strings, finite numbers, booleans, or `null`. JSON Lines input (`.jsonl`) parses each
+non-empty UTF-8 line as a flat JSON object with line-accurate error messages. For example,
 `[{"name":"Ada","hours":2.5},{"name":"Lin","active":true}]` creates columns
-in first-seen key order, leaving missing values blank. An empty array creates
-an empty table. Scalar records, nested objects/arrays, and non-finite numbers
-are refused with exit code 2 before the destination is replaced.
+in first-seen key order, leaving missing values blank in tabular exports while
+preserving per-record keys and `null` values in `.json` ↔ `.jsonl` conversions.
+An empty array or empty `.jsonl` file creates an empty table. Scalar records,
+nested objects/arrays, and non-finite numbers are refused with exit code 2
+before the destination is replaced.
+
+CSV and XLSX exports to `.json` and `.jsonl` require unique, non-empty column names
+in the header row and reject data rows with more columns than the header (preventing
+silent column overwrite or truncation). XLSX dates and timestamps are serialized as
+ISO-8601 strings.
 
 `--list-sheets` prints a JSON array of worksheet names in workbook order.
 Pass a name to `--sheet` to select that worksheet. XLSX-to-CSV export writes

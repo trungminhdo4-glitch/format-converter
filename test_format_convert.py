@@ -117,7 +117,7 @@ class FormatConvertTests(unittest.TestCase):
                  {"a": float("nan")}, {"a": float("inf")}]
         src = self.d / "invalid-table.json"
         for data in cases:
-            for suffix in (".md", ".txt", ".xlsx"):
+            for suffix in (".md", ".txt", ".xlsx", ".csv", ".jsonl"):
                 with self.subTest(data=data, suffix=suffix):
                     src.write_text(json.dumps(data), encoding="utf-8")
                     out = self.d / ("existing" + suffix)
@@ -583,6 +583,138 @@ class FormatConvertTests(unittest.TestCase):
                 self.assertIn(diagnostic, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(out.read_text(encoding="utf-8"), "original")
+
+    def test_csv_to_json_and_jsonl_preserves_literal_strings_and_empty_tables(self) -> None:
+        src = self.d / "de-export.csv"
+        _ = src.write_bytes("Name;Code;Formel\r\nMüller;0042;=1+2\r\n".encode("cp1252"))
+        json_out = self.d / "de-export.json"
+        jsonl_out = self.d / "de-export.jsonl"
+        self.assertEqual(run(str(src), "-o", str(json_out)).returncode, 0)
+        self.assertEqual(run(str(src), "-o", str(jsonl_out)).returncode, 0)
+        expected = [{"Name": "Müller", "Code": "0042", "Formel": "=1+2"}]
+        self.assertEqual(json.loads(json_out.read_text(encoding="utf-8")), expected)
+        self.assertEqual(
+            [json.loads(line) for line in jsonl_out.read_text(encoding="utf-8").splitlines()],
+            expected,
+        )
+
+        empty_csv = self.d / "empty.csv"
+        _ = empty_csv.write_text("", encoding="utf-8")
+        empty_json = self.d / "empty.json"
+        empty_jsonl = self.d / "empty.jsonl"
+        self.assertEqual(run(str(empty_csv), "-o", str(empty_json)).returncode, 0)
+        self.assertEqual(run(str(empty_csv), "-o", str(empty_jsonl)).returncode, 0)
+        self.assertEqual(json.loads(empty_json.read_text(encoding="utf-8")), [])
+        self.assertEqual(empty_jsonl.read_text(encoding="utf-8"), "")
+
+    def test_json_jsonl_and_csv_interoperability_and_pdf_table_export(self) -> None:
+        records = [
+            {"name": "Ada", "score": 98.5, "active": True, "note": None},
+            {"name": "Lin", "score": 100, "extra": "ok"},
+        ]
+        json_src = self.d / "input.json"
+        _ = json_src.write_text(json.dumps(records), encoding="utf-8")
+
+        jsonl_mid = self.d / "mid.jsonl"
+        res_jsonl = run(str(json_src), "-o", str(jsonl_mid))
+        self.assertEqual(res_jsonl.returncode, 0, res_jsonl.stderr)
+        json_roundtrip = self.d / "roundtrip.json"
+        res_json = run(str(jsonl_mid), "-o", str(json_roundtrip))
+        self.assertEqual(res_json.returncode, 0, res_json.stderr)
+        self.assertEqual(json.loads(json_roundtrip.read_text(encoding="utf-8")), records)
+
+        csv_out = self.d / "from-jsonl.csv"
+        res_csv = run(str(jsonl_mid), "-o", str(csv_out))
+        self.assertEqual(res_csv.returncode, 0, res_csv.stderr)
+        with csv_out.open(encoding="utf-8", newline="") as stream:
+            self.assertEqual(
+                list(csv.reader(stream)),
+                [
+                    ["name", "score", "active", "note", "extra"],
+                    ["Ada", "98.5", "True", "", ""],
+                    ["Lin", "100", "", "", "ok"],
+                ],
+            )
+
+        for tabular in (json_src, jsonl_mid, csv_out):
+            pdf_out = self.d / f"{tabular.stem}.pdf"
+            res_pdf = run(str(tabular), "-o", str(pdf_out))
+            self.assertEqual(res_pdf.returncode, 0, res_pdf.stderr)
+            self.assertTrue(pdf_out.read_bytes().startswith(b"%PDF"))
+
+    def test_xlsx_to_json_and_jsonl_supports_sheet_selection_and_dates(self) -> None:
+        import datetime as dt
+        import openpyxl
+
+        xlsx = self.d / "book.xlsx"
+        wb = openpyxl.Workbook()
+        first = wb.active
+        assert first is not None
+        first.title = "Roh"
+        first.append(["ignore"])
+        report = wb.create_sheet("Auswertung")
+        report.append(["Kunde", "Datum", "Betrag", "Aktiv"])
+        report.append(["Müller", dt.date(2026, 12, 3), 49.95, True])
+        report.append(["Bäcker", None, 0, False])
+        wb.save(xlsx)
+
+        json_out = self.d / "report.json"
+        res = run(str(xlsx), "-o", str(json_out), "--sheet", "Auswertung")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            json.loads(json_out.read_text(encoding="utf-8")),
+            [
+                {
+                    "Kunde": "Müller",
+                    "Datum": "2026-12-03T00:00:00",
+                    "Betrag": 49.95,
+                    "Aktiv": True,
+                },
+                {"Kunde": "Bäcker", "Datum": "", "Betrag": 0, "Aktiv": False},
+            ],
+        )
+        self.assertEqual(
+            format_convert.table_to_records(["Tag"], [[dt.date(2026, 12, 3)]]),
+            [{"Tag": "2026-12-03"}],
+        )
+
+    def test_table_to_json_rejects_duplicate_empty_or_overflow_columns_safely(self) -> None:
+        out = self.d / "target.json"
+        _ = out.write_text('[{"keep": true}]\n', encoding="utf-8")
+        bad_csvs = (
+            ("dup.csv", "Name,Name\nAda,Lin\n", "Doppelter Spaltenname"),
+            ("empty-col.csv", "Name,\nAda,1\n", "Leerer Spaltenname"),
+            ("overflow.csv", "Name,Score\nAda,10,EXTRA\n", "mehr Spalten"),
+        )
+        for filename, content, expected_msg in bad_csvs:
+            with self.subTest(filename=filename):
+                src = self.d / filename
+                _ = src.write_text(content, encoding="utf-8")
+                res = run(str(src), "-o", str(out), "--overwrite")
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(expected_msg, res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8"), '[{"keep": true}]\n')
+
+    def test_invalid_jsonl_reports_line_and_preserves_existing_output(self) -> None:
+        source = self.d / "bad.jsonl"
+        out = self.d / "existing.csv"
+        _ = out.write_text("keep\n1\n", encoding="utf-8")
+        cases = (
+            (b'{"a": 1}\n\n{"a":\n', "Zeile 3"),
+            (b'{"a": 1}\n[1, 2]\n', "Zeile 2 muss ein Objekt sein"),
+            (b'{"a": {"nested": 1}}\n', "Zeile 1 enthaelt einen verschachtelten Zellwert"),
+            (b'{"a": NaN}\n', "Zeile 1 enthaelt eine nicht endliche Zahl"),
+            (b'\xff\n', "UTF-8"),
+        )
+        for payload, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                _ = source.write_bytes(payload)
+                res = run(str(source), "-o", str(out), "--overwrite")
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(diagnostic, res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8"), "keep\n1\n")
 
 
 if __name__ == "__main__":
