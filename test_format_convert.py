@@ -400,16 +400,19 @@ class FormatConvertTests(unittest.TestCase):
         self.assertTrue(out.read_bytes().startswith(b"%PDF"))
 
     def test_single_pdf_copy(self):
-        from PIL import Image
-        img = self.d / "l.png"
-        Image.new("RGB", (20, 20), "red").save(img)
+        from pypdf import PdfReader, PdfWriter
+
         one = self.d / "l.pdf"
-        self.assertEqual(run(str(img), "-o", str(one)).returncode, 0)
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.add_metadata({"/Title": "Quarterly report"})
+        writer.add_outline_item("Section 1", 0)
+        writer.write(one)
         copy = self.d / "l-copy.pdf"
         p = run(str(one), "-o", str(copy))
         self.assertEqual(p.returncode, 0, p.stderr)
-        from pypdf import PdfReader
-        self.assertEqual(len(PdfReader(str(copy)).pages), 1)
+        self.assertEqual(copy.read_bytes(), one.read_bytes())
+        self.assertEqual(len(PdfReader(copy).pages), 1)
 
     def test_sheet_on_non_xlsx_does_not_write_output(self) -> None:
         src = self.d / "source.csv"
@@ -644,6 +647,7 @@ class FormatConvertTests(unittest.TestCase):
 
     def test_xlsx_to_json_and_jsonl_supports_sheet_selection_and_dates(self) -> None:
         import datetime as dt
+
         import openpyxl
 
         xlsx = self.d / "book.xlsx"

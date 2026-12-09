@@ -29,8 +29,10 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from html import escape
 from html.parser import HTMLParser
@@ -236,7 +238,7 @@ def _json_cell_value(value: object, row_number: int, column_name: str) -> object
     )
 
 
-def table_to_records(header: list[object], rows: list[list[object]]) -> list[dict[str, object]]:
+def table_to_records(header: Sequence[object], rows: Sequence[Sequence[object]]) -> list[dict[str, object]]:
     if not header and not any(rows):
         return []
     if not header:
@@ -453,6 +455,14 @@ def _write_conversion(inputs, tmp: Path, sheet):
     out_suf = tmp.suffix.lower()
     if out_suf == ".pdf" and all(s == ".pdf" for s in in_suf):
         pypdf = need("pypdf")
+        if len(srcs) == 1:
+            with srcs[0].open("rb") as source:
+                # Resolve the page tree before copying the original document bytes.
+                pypdf.PdfReader(source).get_num_pages()
+                source.seek(0)
+                with tmp.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
+            return
         writer = pypdf.PdfWriter()
         for s in srcs:
             for page in pypdf.PdfReader(str(s)).pages:
