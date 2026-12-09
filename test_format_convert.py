@@ -647,6 +647,7 @@ class FormatConvertTests(unittest.TestCase):
 
     def test_xlsx_to_json_and_jsonl_supports_sheet_selection_and_dates(self) -> None:
         import datetime as dt
+
         import openpyxl
 
         xlsx = self.d / "book.xlsx"

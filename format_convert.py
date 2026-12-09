@@ -28,10 +28,11 @@ import io
 import json
 import math
 import os
-import shutil
 import re
+import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from html import escape
 from html.parser import HTMLParser
@@ -237,7 +238,7 @@ def _json_cell_value(value: object, row_number: int, column_name: str) -> object
     )
 
 
-def table_to_records(header: list[object], rows: list[list[object]]) -> list[dict[str, object]]:
+def table_to_records(header: Sequence[object], rows: Sequence[Sequence[object]]) -> list[dict[str, object]]:
     if not header and not any(rows):
         return []
     if not header:
