@@ -722,3 +722,381 @@ def _materialize_uploads(uploads: list[dict], tmpdir: Path) -> list[Path]:
         dest.write_bytes(content)
         paths.append(dest)
     return paths
+
+
+class FormatConvertHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return  # Keep server output quiet during CLI/test use
+
+    def _send_security_headers(self, *, is_html: bool = False):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if is_html:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "form-action 'self'; frame-ancestors 'none'",
+            )
+
+    def _drain_small_body(self):
+        if getattr(self, "_body_read", False):
+            return
+        try:
+            length = int((self.headers.get("Content-Length") or "0").strip())
+        except ValueError:
+            return
+        if 0 < length <= 65536:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+        self._body_read = True
+
+    def _send_json(self, status: int, payload: dict, *, close_conn: bool = False):
+        if int(status) >= 400 and not close_conn:
+            self._drain_small_body()
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if close_conn:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self._send_security_headers(is_html=False)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _check_request_security(self, *, require_same_origin: bool = False) -> bool:
+        server_port = self.server.server_address[1]
+        if not _is_allowed_host_header(self.headers.get("Host"), server_port):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Ungueltiger Host-Header (nur lokaler Loopback-Zugriff erlaubt)"},
+            )
+            return False
+        if require_same_origin:
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Cross-Site-Anfrage blockiert (Sec-Fetch-Site)"},
+                )
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                if not _is_allowed_origin_url(origin, server_port):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Cross-Origin-Anfrage blockiert (Origin)"},
+                    )
+                    return False
+            else:
+                referer = self.headers.get("Referer")
+                if referer is not None and not _is_allowed_origin_url(referer, server_port):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Cross-Origin-Anfrage blockiert (Referer)"},
+                    )
+                    return False
+        return True
+
+    def _read_json_body(self) -> dict:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise UnsupportedMediaTypeError("Content-Type muss application/json sein")
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Ungueltiger Content-Length-Header") from exc
+        if length < 0:
+            raise ValueError("Ungueltiger Content-Length-Header")
+        if length == 0:
+            return {}
+        if length > MAX_UPLOAD_BYTES:
+            raise PayloadTooLargeError(f"Anfrage zu gross (Limit: {MAX_UPLOAD_BYTES} Bytes)")
+        self._body_read = True
+        raw = self.rfile.read(length)
+        if len(raw) < length:
+            raise ValueError("Unvollstaendiger Request-Body (Verbindung abgebrochen)")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON-Body muss ein Objekt sein")
+        return data
+
+    def do_GET(self):
+        if not self._check_request_security(require_same_origin=False):
+            return
+        if self.path == "/" or self.path.startswith("/?"):
+            body = INDEX_HTML.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(is_html=True)
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            return
+        if self.path == "/api/matrix":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "inputs": format_convert.MATRIX,
+                    "refused": sorted(format_convert.REFUSED),
+                    "deps": {k: v[0] for k, v in format_convert.DEPS.items()},
+                },
+            )
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Nicht gefunden"})
+
+    def do_POST(self):
+        if not self._check_request_security(require_same_origin=True):
+            return
+        try:
+            body = self._read_json_body()
+        except PayloadTooLargeError as exc:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}, close_conn=True)
+            return
+        except UnsupportedMediaTypeError as exc:
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Ungueltige Anfrage: {exc}"})
+            return
+
+        if self.path == "/api/inspect":
+            target_format = body.get("target_format")
+            sheet = body.get("sheet") or None
+            try:
+                preview_rows = max(1, min(100, int(body.get("preview_rows", 5))))
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preview_rows muss eine Zahl sein"})
+                return
+            if body.get("uploads"):
+                resp_status = HTTPStatus.OK
+                resp_payload = None
+                with tempfile.TemporaryDirectory() as tmp:
+                    try:
+                        paths = _materialize_uploads(body["uploads"], Path(tmp))
+                    except PayloadTooLargeError as exc:
+                        resp_status, resp_payload = HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
+                    except Exception as exc:
+                        resp_status, resp_payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                    else:
+                        report = format_convert.inspect_inputs(
+                            paths, target_format=target_format, sheet=sheet, preview_rows=preview_rows
+                        )
+                        # Restore sanitized upload names in report
+                        for info, up in zip(report["inputs"], body["uploads"]):
+                            info["name"] = _sanitize_upload_name(up.get("name", info["name"]), 0)
+                        resp_payload = report
+                self._send_json(resp_status, resp_payload)
+                return
+            paths = body.get("paths") or []
+            report = format_convert.inspect_inputs(
+                paths, target_format=target_format, sheet=sheet, preview_rows=preview_rows
+            )
+            self._send_json(HTTPStatus.OK, report)
+            return
+
+        if self.path == "/api/convert":
+            sheet = body.get("sheet") or None
+            overwrite = bool(body.get("overwrite", False))
+            want_audit = bool(body.get("audit", False))
+            if body.get("uploads"):
+                try:
+                    with format_convert._capture_context(capture_errors=True):
+                        target_ext = format_convert._validate_target_ext(str(body.get("target_format", "")))
+                except format_convert.ConversionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"status": "error", "error": str(exc)})
+                    return
+                resp_status = HTTPStatus.OK
+                resp_payload = None
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    try:
+                        paths = _materialize_uploads(body["uploads"], tmp_path)
+                    except PayloadTooLargeError as exc:
+                        resp_status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+                        resp_payload = {"status": "error", "error": str(exc)}
+                    except Exception as exc:
+                        resp_status = HTTPStatus.BAD_REQUEST
+                        resp_payload = {"status": "error", "error": str(exc)}
+                    else:
+                        first_safe = _sanitize_upload_name(body["uploads"][0].get("name", "output"), 0)
+                        first_stem = Path(first_safe).stem or "output"
+                        out_name = f"{first_stem}{target_ext}"
+                        out_dir = tmp_path / "out"
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        out_file = out_dir / out_name
+                        if out_file.resolve().parent != out_dir.resolve():
+                            resp_status = HTTPStatus.BAD_REQUEST
+                            resp_payload = {"status": "error", "error": "Ungueltiger Ausgabedateiname"}
+                        else:
+                            try:
+                                report = format_convert.convert_with_report(
+                                    paths, out_file, overwrite=True, sheet=sheet, capture_errors=True
+                                )
+                            except format_convert.ConversionError as exc:
+                                resp_status = HTTPStatus.UNPROCESSABLE_ENTITY
+                                resp_payload = {"status": "error", "error": str(exc)}
+                            else:
+                                audit_rep = None
+                                if want_audit and len(paths) == 1:
+                                    try:
+                                        audit_rep = format_convert.audit_tabular(
+                                            paths[0], out_file, sheet=sheet, capture_errors=True
+                                        )
+                                    except format_convert.ConversionError as exc:
+                                        audit_rep = {"status": "error", "error": str(exc)}
+                                content_b64 = base64.b64encode(out_file.read_bytes()).decode("ascii")
+                                resp_payload = {
+                                    "status": "ok",
+                                    "filename": out_name,
+                                    "content_b64": content_b64,
+                                    "diagnostics": report["diagnostics"],
+                                }
+                                if audit_rep is not None:
+                                    resp_payload["audit"] = audit_rep
+                self._send_json(resp_status, resp_payload)
+                return
+
+            paths = body.get("paths") or []
+            output = body.get("output")
+            if not paths or not output:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"status": "error", "error": "paths und output erforderlich"})
+                return
+            try:
+                report = format_convert.convert_with_report(
+                    paths, output, overwrite=overwrite, sheet=sheet, capture_errors=True
+                )
+            except format_convert.ConversionError as exc:
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"status": "error", "error": str(exc)})
+                return
+            if want_audit and len(paths) == 1:
+                try:
+                    report["audit"] = format_convert.audit_tabular(
+                        paths[0], report["output"], sheet=sheet, capture_errors=True
+                    )
+                except format_convert.ConversionError as exc:
+                    report["audit"] = {"status": "error", "error": str(exc)}
+            self._send_json(HTTPStatus.OK, {"status": "ok", **report})
+            return
+
+        if self.path == "/api/audit":
+            sheet = body.get("sheet") or None
+            target_sheet = body.get("target_sheet") or None
+            if body.get("uploads"):
+                uploads = body["uploads"]
+                if not isinstance(uploads, list) or len(uploads) != 2:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "uploads muss genau zwei Dateien (Quelle und Ziel) enthalten"},
+                    )
+                    return
+                resp_status = HTTPStatus.OK
+                resp_payload = None
+                with tempfile.TemporaryDirectory() as tmp:
+                    try:
+                        paths = _materialize_uploads(uploads, Path(tmp))
+                    except PayloadTooLargeError as exc:
+                        resp_status, resp_payload = HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
+                    except Exception as exc:
+                        resp_status, resp_payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                    else:
+                        try:
+                            resp_payload = format_convert.audit_tabular(
+                                paths[0], paths[1], sheet=sheet, target_sheet=target_sheet, capture_errors=True
+                            )
+                        except format_convert.ConversionError as exc:
+                            resp_status, resp_payload = HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)}
+                self._send_json(resp_status, resp_payload)
+                return
+
+            source = body.get("source")
+            target = body.get("target")
+            if not source or not target:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "source und target (oder 2 uploads) erforderlich"})
+                return
+            try:
+                audit_rep = format_convert.audit_tabular(
+                    source, target, sheet=sheet, target_sheet=target_sheet, capture_errors=True
+                )
+            except format_convert.ConversionError as exc:
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, audit_rep)
+            return
+
+        if self.path == "/api/batch":
+            paths = body.get("paths") or []
+            output_dir = body.get("output_dir")
+            target_format = body.get("target_format")
+            overwrite = bool(body.get("overwrite", False))
+            sheet = body.get("sheet") or None
+            fail_fast = bool(body.get("fail_fast", False))
+            if not paths or not output_dir or not target_format:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "paths, output_dir und target_format erforderlich"},
+                )
+                return
+            try:
+                summary = format_convert.convert_batch(
+                    paths, output_dir, target_format, overwrite=overwrite, sheet=sheet, fail_fast=fail_fast
+                )
+            except format_convert.ConversionError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, summary)
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Nicht gefunden"})
+
+
+class _LocalThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    if host.strip().lower() not in ALLOWED_BIND_HOSTS:
+        raise ValueError(
+            f"Unsicherer Bind-Host {host!r} abgelehnt: Offline-UI darf nur lokal ({', '.join(sorted(ALLOWED_BIND_HOSTS))}) laufen."
+        )
+    return _LocalThreadingHTTPServer((host, port), FormatConvertHandler)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False):
+    server = create_server(host=host, port=port)
+    url = f"http://{host}:{server.server_address[1]}/"
+    print(f"Format Converter Offline-UI laeuft unter {url} (Strg+C zum Beenden)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Offline Local Web UI fuer format_convert.")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--open", action="store_true", help="Im Standardbrowser oeffnen")
+    args = ap.parse_args(argv)
+    serve(port=args.port, open_browser=args.open)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
