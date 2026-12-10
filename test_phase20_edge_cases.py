@@ -185,6 +185,8 @@ class Phase20EdgeCasesTests(unittest.TestCase):
         self.assertEqual(rows[1], ["Start", "2026-12-09T00:00:00", "2026-12-09T14:30:00"])
 
     def test_nested_json_nulls_and_large_int_to_xlsx_md_pdf(self):
+        from openpyxl import load_workbook
+
         # Nested JSON cell values are refused (upstream #9/#11 semantics), not serialized.
         nested = self.d / "nested.json"
         nested.write_text(json.dumps([{"id": 1, "tags": ["math"], "meta": {"role": "admin"}}]), encoding="utf-8")

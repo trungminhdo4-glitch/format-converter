@@ -126,12 +126,13 @@ def _read_raw_table(path: Path, sheet: str | None = None) -> tuple[list[str], li
         fc.fail(f"Roundtrip-Audit unterstuetzt nur Tabellenformate (.csv, .json, .xlsx), nicht {suf}")
     if suf == ".csv":
         text, _ = fc.read_csv_text_with_meta(path)
+        text = text.lstrip("\r\n")  # same leading-blank-line rule as the converter
         delim = fc.csv_delimiter(text)
         rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
         if not rows:
             return [], []
         return [str(h) for h in rows[0]], rows[1:]
-    if suf == ".json":
+    if suf in (".json", ".jsonl"):
         keys, items = fc._load_json_records(path)
         header = [str(k) for k in keys]
         rows = [[item.get(k, None) for k in keys] for item in items]

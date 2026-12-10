@@ -175,6 +175,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
             with fc._capture_context(capture_errors=True) as inner_diags:
                 if suf == ".csv":
                     text, enc = fc.read_csv_text_with_meta(src)
+                    text = text.lstrip("\r\n")  # same leading-blank-line rule as the converter
                     delim = fc.csv_delimiter(text)
                     delim_label = {"\t": "TAB", ",": ",", ";": ";", "|": "|"}.get(delim, delim)
                     file_infos[0]["encoding"] = enc
@@ -202,7 +203,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                             if fc._has_leading_zero_code(val):
                                 leading_zeros += 1
                     dup_headers = sorted({h for h in header if header.count(h) > 1})
-                    empty_headers = sum(1 for h in header if not str(h).strip())
+                    empty_headers = sum(1 for h in header if str(h) == "")
                     schema = {
                         "columns": header,
                         "column_count": len(header),
@@ -219,7 +220,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                             "info",
                             f"{leading_zeros} Zelle(n) mit fuehrender Null erkannt (werden als Text erhalten).",
                         )
-                    if target_ext == ".json":
+                    if target_ext in (".json", ".jsonl"):
                         if empty_headers:
                             blocking_errors.append("JSON-Export erfordert nicht-leere Spaltenueberschriften")
                         if dup_headers:
@@ -237,7 +238,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                             f"{wide_rows} Zeile(n) haben mehr Spalten als die Kopfzeile.",
                         )
 
-                elif suf == ".json":
+                elif suf in (".json", ".jsonl"):
                     keys, items = fc._load_json_records(src)
                     file_infos[0]["encoding"] = "utf-8"
                     nested_count = 0
@@ -318,7 +319,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                                     leading_zeros += 1
                     formula_count, uncached_count = fc._emit_xlsx_formula_diagnostics(src, sheet)
                     dup_headers = sorted({h for h in header if header.count(h) > 1})
-                    empty_headers = sum(1 for h in header if not h.strip())
+                    empty_headers = sum(1 for h in header if h == "")
                     schema = {
                         "columns": header,
                         "column_count": len(header),
@@ -337,7 +338,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                             "info",
                             f"{date_cells} Datums-/Zeitwert(e) werden im ISO-8601-Format exportiert.",
                         )
-                    if target_ext == ".json":
+                    if target_ext in (".json", ".jsonl"):
                         if empty_headers:
                             blocking_errors.append("JSON-Export erfordert nicht-leere Spaltenueberschriften")
                         if dup_headers:

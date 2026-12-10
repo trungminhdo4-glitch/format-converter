@@ -46,6 +46,7 @@ from itertools import chain
 from pathlib import Path
 from typing import NoReturn
 import zipfile
+import zlib
 from zipfile import BadZipFile
 
 DEPS = {
@@ -85,6 +86,7 @@ XLSX_TITLE_REPLACEMENTS = str.maketrans(dict.fromkeys("[]:*?/\\", "_"))
 IEEE754_MAX_SAFE_INT = (1 << 53) - 1  # 9007199254740991 (~15-16 significant digits)
 MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit for DOCX/XLSX ZIP archives
 MAX_ZIP_ENTRIES = 2000
+_ZIP_VERIFY_CHUNK = 1024 * 1024
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -220,7 +222,45 @@ def _check_zip_safety(
                         f"{label} ueberschreitet Sicherheitslimit fuer entpackte Groesse "
                         f"({total_uncompressed} > {max_uncompressed_bytes} Bytes): {path}"
                     )
-    except (OSError, BadZipFile) as exc:
+            # Declared sizes are attacker-controlled metadata, not a resource bound:
+            # inflate every entry in bounded chunks and count the bytes that really
+            # come out, before any Office parser calls ZipFile.read() on a member.
+            actual_total = 0
+            for info in infos:
+                if info.is_dir():
+                    continue
+                actual = 0
+                with zf.open(info) as member:
+                    while True:
+                        try:
+                            # zipfile caps output at the declared size and then checks the CRC,
+                            # so an understated size ends here instead of inflating unbounded.
+                            chunk = member.read(min(_ZIP_VERIFY_CHUNK, info.file_size - actual + 1))
+                        except (BadZipFile, EOFError, zlib.error) as exc:
+                            fail(
+                                f"{label} hat inkonsistente ZIP-Metadaten oder beschaedigte Daten "
+                                f"({info.filename}: {exc}): {path}"
+                            )
+                        if not chunk:
+                            break
+                        actual += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > max_uncompressed_bytes:
+                            fail(
+                                f"{label} ueberschreitet Sicherheitslimit fuer entpackte Groesse "
+                                f"(tatsaechlich > {max_uncompressed_bytes} Bytes): {path}"
+                            )
+                        if actual > info.file_size:
+                            fail(
+                                f"{label} hat inkonsistente ZIP-Metadaten ({info.filename}: mehr Daten "
+                                f"als die angegebenen {info.file_size} Bytes): {path}"
+                            )
+                if actual != info.file_size:
+                    fail(
+                        f"{label} hat inkonsistente ZIP-Metadaten ({info.filename}: {actual} statt "
+                        f"{info.file_size} Bytes): {path}"
+                    )
+    except (OSError, BadZipFile, EOFError, zlib.error, NotImplementedError, RuntimeError) as exc:
         fail(f"{label} kann nicht geoeffnet werden: {path} ({exc})")
 
 
@@ -611,14 +651,19 @@ def markdown_cell(value: object) -> str:
     strikethrough or link can open; a backslash that would escape the next
     character becomes an entity, so it stays visible.
     """
-    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = "" if value is None else str(value)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return _ESCAPING_BACKSLASH.sub("&#92;", escape(text, quote=False)).translate(
         _INLINE_ENTITIES
     )
 
 
+def _plain_cell(value: object) -> str:
+    return "" if value is None else str(value)
+
+
 def table_to_markdown(header, rows, *, escape_cells: bool = True):
-    cell_text = markdown_cell if escape_cells else str
+    cell_text = markdown_cell if escape_cells else _plain_cell
     out = [
         "| " + " | ".join(map(cell_text, header)) + " |",
         "| " + " | ".join("---" for _ in header) + " |",
@@ -1120,7 +1165,18 @@ def _format_batch_human(summary: dict) -> str:
     return format_convert_ops.format_batch_human(summary)
 
 
+def _utf8_streams():
+    """JSON is UTF-8 (RFC 8259); Windows pipes default to the ANSI code page."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty() and (stream.encoding or "").lower().replace("-", "") != "utf8":
+                stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _utf8_streams()
     ap = argparse.ArgumentParser(description="Offline Formatkonverter (fail-closed).")
     ap.add_argument("inputs", nargs="*", help="Eingabedatei(en)")
     ap.add_argument("-o", "--output", help="Zieldatei")
