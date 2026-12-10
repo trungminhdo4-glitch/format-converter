@@ -285,5 +285,13 @@ class AuditOutcomeTests(Tmp):
         self.assertIn("intended_change", text)
 
 
+class DemoTests(unittest.TestCase):
+    def test_end_user_demo_passes(self):
+        p = subprocess.run([sys.executable, str(ROOT / "examples" / "demo.py")], capture_output=True, timeout=180, check=False)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out + p.stderr.decode("utf-8", "replace"))
+        self.assertIn("DEMO OK", out)
+
+
 if __name__ == "__main__":
     unittest.main()

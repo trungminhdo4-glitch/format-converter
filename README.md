@@ -18,7 +18,21 @@ python format_convert.py Mappe.xlsx -o Daten.csv --sheet "Daten 2026"
 python format_convert.py Seite1.png Seite2.jpg -o Scan.pdf
 ```
 
-Or install locally as an editable package with console entry points (`pyproject.toml`):
+### Demo in one minute
+
+```bash
+python examples/demo.py          # self-checking walkthrough in a temporary folder; prints DEMO OK
+python examples/demo.py --keep   # keep the folder to open the produced files
+```
+
+The demo converts a German Excel CSV (Windows-1252, `;`, decimal comma,
+postcodes like `01067`) to XLSX with `--audit`, back to JSON and CSV
+(`unexpected_loss=0`), and shows two refusals: nested JSON with an existing
+target left untouched, and no overwrite without `--overwrite`.
+
+Or install locally as an editable package with console entry points (`pyproject.toml`).
+Not verified in the phase-23 check: building needs `setuptools`, which was not
+installed there.
 
 ```bash
 pip install -e .
@@ -82,7 +96,7 @@ ISO-8601 strings.
 - `--inspect [--to .ext] [--sheet NAME] [--preview-rows N] [--json]`: Inspects encoding, delimiter, sheets, dimensions, schema, preview rows/lines, blocking errors, and format-specific data-integrity warnings before converting.
 - `--batch --to .ext --output-dir DIR [--overwrite] [--fail-fast] [--json]`: Converts multiple files independently with **per-file atomic** error handling, filename collision protection, and a structured per-file summary. **Batch atomicity note**: batch mode is per-file atomic, *not* whole-batch transactional — if file 1 succeeds and file 2 fails, file 1's output remains in `DIR` while file 2 leaves no partial file (and any existing target for file 2 stays untouched).
 - `--ui [--port 8765] [--open]` (or `python -m format_convert_ui`): Starts a zero-dependency local HTTP UI bound strictly to `127.0.0.1` for drag-and-drop preview, integrity diagnostics, optional roundtrip-audit, single/multi-file conversion, and batch conversion.
-- `--audit` (with `-o AUSGABE` or standalone `QUELLE ZIEL --audit`): Compares tabular input vs output (`.csv`, `.json`, `.xlsx`) to detect stripped leading zeros, IEEE-754 numeric precision loss, `NULL`/empty-string conflation, date/timezone shifts, silent type coercions, and structural drift. Standalone `--audit` exits `0` when clean and `1` when findings are detected.
+- `--audit` (with `-o AUSGABE` or standalone `QUELLE ZIEL --audit`): Compares tabular input vs output (`.csv`, `.json`, `.xlsx`) to detect stripped leading zeros, IEEE-754 numeric precision loss, `NULL`/empty-string conflation, date/timezone shifts, silent type coercions, and structural drift. Standalone `--audit` exits `0` when clean and `1` when findings are detected. Each finding also has an `outcome` (summary `by_outcome`): `unexpected_loss` (zeros, digits, values, time or structure changed) vs `expected_conversion` (same value in the target's representation, e.g. CSV strings, `null` as empty cell, `1.0` vs `1.00`); `not_checkable` marks skipped non-tabular targets, and `intended_change` is never assigned automatically. Rows and columns are compared by position, not by header name.
 
 Markdown tables keep literal `|` characters and embedded line breaks inside
 their original cells using HTML entities and `<br>`. Backticks and escaping
@@ -97,7 +111,7 @@ overwritten without `--overwrite`. Writes are atomic (temp + replace).
 
 - **Loopback-only binding**: `create_server()` refuses non-loopback bind hosts (only `127.0.0.1`, `localhost`, `::1` allowed); CLI binds `127.0.0.1`.
 - **DNS rebinding & CSRF protection**: Every HTTP request validates the `Host` header against loopback + active port; state-changing `POST` endpoints additionally enforce `Content-Type: application/json`, `Origin` / `Referer` same-origin checks, and `Sec-Fetch-Site` checks.
-- **Upload, ZIP & path hardening**: Request bodies are capped at 50 MiB (`413 Payload Too Large`), uploads at 50 files / 40 MiB decoded, DOCX/XLSX ZIP containers at 100 MiB uncompressed / 2,000 entries (zip-bomb guard), `preview_rows` clamped to `1..100`, uploaded filenames and target extensions sanitized against path traversal, Windows reserved device names (`CON`, `NUL`, `AUX`, `COM1`..`LPT9`), trailing spaces/dots, NTFS ADS colons, drive-relative paths, and UNC network paths (`\\server\share`). Symlink or directory targets are refused.
+- **Upload, ZIP & path hardening**: Request bodies are capped at 50 MiB (`413 Payload Too Large`), uploads at 50 files / 40 MiB decoded, DOCX/XLSX ZIP containers at 100 MiB uncompressed / 2,000 entries (zip-bomb guard; every entry is inflated in bounded chunks and the real bytes are counted, so understated or inconsistent size metadata is refused before any Office parser runs), `preview_rows` clamped to `1..100`, uploaded filenames and target extensions sanitized against path traversal, Windows reserved device names (`CON`, `NUL`, `AUX`, `COM1`..`LPT9`), trailing spaces/dots, NTFS ADS colons, drive-relative paths, and UNC network paths (`\\server\share`). Symlink or directory targets are refused.
 - **Safe atomic writes**: Conversions write to a private temporary directory beside the output and atomically rename/replace only after full success, cleaning up temporary files on error and leaving existing targets untouched if a source file is corrupt.
 
 ## Requirements
