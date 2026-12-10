@@ -239,5 +239,51 @@ class ParallelAndTempTests(Tmp):
         self.assertEqual(leftovers, [])
 
 
+class AuditOutcomeTests(Tmp):
+    """roundtrip-audit separates unexpected loss / expected conversion / intended change / not checkable."""
+
+    def _audit(self, *args):
+        p = run_bytes(*args, "--audit", "--json")
+        self.assertIn(p.returncode, (0, 1), p.stderr)
+        data = json.loads(p.stdout.decode("utf-8"))
+        return data.get("audit", data)
+
+    def test_json_to_csv_string_representation_is_expected_conversion_only(self):
+        src = self.d / "t.json"
+        src.write_text('[{"id":"00123","n":42,"f":1.5,"ok":true,"note":null}]', encoding="utf-8")
+        audit = self._audit(str(src), "-o", str(self.d / "t.csv"))
+        self.assertEqual(audit["status"], "findings")  # unchanged for compatibility
+        self.assertEqual(audit["summary"]["by_outcome"],
+                         {"unexpected_loss": 0, "expected_conversion": 4, "intended_change": 0, "not_checkable": 0})
+        self.assertEqual({f["outcome"] for f in audit["findings"]}, {"expected_conversion"})
+
+    def test_real_loss_and_equivalent_numbers_are_separated(self):
+        a = self.d / "a.csv"
+        a.write_text("PLZ,v,w\n01067,1.0,x\n", encoding="utf-8")
+        b = self.d / "b.json"
+        b.write_text('[{"PLZ":1067,"v":"1.00","w":"y"}]', encoding="utf-8")
+        audit = self._audit(str(a), str(b))
+        by = {f["column"]: f["outcome"] for f in audit["findings"]}
+        self.assertEqual(by["PLZ"], "unexpected_loss")       # leading zeros lost
+        self.assertEqual(by["v"], "expected_conversion")     # 1.0 == 1.00
+        self.assertEqual(by["w"], "unexpected_loss")         # value changed
+        self.assertEqual(audit["summary"]["by_outcome"]["unexpected_loss"], 2)
+
+    def test_non_tabular_target_is_not_checkable(self):
+        src = self.d / "m.csv"
+        src.write_text("a\nAda\n", encoding="utf-8")
+        audit = self._audit(str(src), "-o", str(self.d / "m.md"))
+        self.assertEqual(audit["status"], "skipped")
+        self.assertEqual(audit["summary"]["by_outcome"]["not_checkable"], 1)
+
+    def test_limitations_name_positional_mapping_and_intent(self):
+        src = self.d / "o.csv"
+        src.write_text("a,b\n1,2\n", encoding="utf-8")
+        audit = self._audit(str(src), "-o", str(self.d / "o.json"))
+        text = " ".join(audit["limitations"])
+        self.assertIn("position", text)
+        self.assertIn("intended_change", text)
+
+
 if __name__ == "__main__":
     unittest.main()

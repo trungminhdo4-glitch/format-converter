@@ -23,7 +23,27 @@ AUDIT_LIMITATIONS = [
     "Compares tabular formats (.csv, .json, .xlsx) only; PDF, Markdown, and DOCX outputs are not parsed back.",
     "CSV has no native type metadata (all CSV cells are strings), so JSON/XLSX -> CSV reflects CSV's string-only representation.",
     "XLSX formula cells are compared by cached values (data_only=True), not formula expressions.",
+    "Rows and columns are matched by position, not by header name; reordered columns show as "
+    "structure_drift plus value_mismatch.",
+    "Each finding carries an outcome: unexpected_loss (value, digits, zeros, time or structure changed), "
+    "expected_conversion (same value in the target format's representation, e.g. CSV strings, "
+    "null as empty cell, 1.0 vs 1.00). intended_change is never assigned automatically: the audit "
+    "cannot know user intent, so deliberate edits appear as unexpected_loss. not_checkable marks "
+    "skipped non-tabular targets.",
 ]
+
+OUTCOMES = ("unexpected_loss", "expected_conversion", "intended_change", "not_checkable")
+
+
+def _outcome(category: str, severity: str, message: str) -> str:
+    """Map a symptom category to one of OUTCOMES (status/exit codes stay category-based)."""
+    if category in ("type_coercion", "null_empty_conflation"):
+        return "expected_conversion"
+    if category == "precision_loss" and severity == "warning":
+        return "expected_conversion"  # numerically equal, only digits/format differ
+    if category == "date_timezone_shift" and message.startswith("Datum zu Zeitstempel erweitert"):
+        return "expected_conversion"
+    return "unexpected_loss"
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(
@@ -326,16 +346,20 @@ def audit_tables(
 ) -> dict:
     """Compare two in-memory tabular datasets and return a structured audit report."""
     counts = {cat: 0 for cat in _CATEGORIES}
+    outcome_counts = {name: 0 for name in OUTCOMES}
     findings: list[dict] = []
     truncated = False
 
     def record(category: str, severity: str, row: int, column: str, s_val, d_val, message: str):
         nonlocal truncated
         counts[category] += 1
+        outcome = _outcome(category, severity, message)
+        outcome_counts[outcome] += 1
         if len(findings) < max_findings:
             findings.append(
                 {
                     "category": category,
+                    "outcome": outcome,
                     "severity": severity,
                     "row": row,
                     "column": column,
@@ -405,6 +429,7 @@ def audit_tables(
         "summary": {
             "total_findings": total,
             "by_category": counts,
+            "by_outcome": outcome_counts,
         },
         "findings": findings,
         "truncated": truncated,
@@ -439,7 +464,11 @@ def audit_tabular(
                 ),
                 "source": {"path": str(src), "suffix": src_suf},
                 "target": {"path": str(dst), "suffix": dst_suf},
-                "summary": {"total_findings": 0, "by_category": {cat: 0 for cat in _CATEGORIES}},
+                "summary": {
+                    "total_findings": 0,
+                    "by_category": {cat: 0 for cat in _CATEGORIES},
+                    "by_outcome": {name: int(name == "not_checkable") for name in OUTCOMES},
+                },
                 "findings": [],
                 "truncated": False,
                 "limitations": list(AUDIT_LIMITATIONS),
@@ -470,7 +499,12 @@ def format_audit_human(report: dict) -> str:
         )
     by_cat = summary.get("by_category", {})
     parts = [f"{k}={v}" for k, v in by_cat.items() if v]
-    lines = [f"AUDIT HINWEISE ({total} Abweichung(en)): {', '.join(parts)}"]
+    by_out = summary.get("by_outcome", {})
+    lines = [
+        f"AUDIT HINWEISE ({total} Abweichung(en)): {', '.join(parts)}",
+        f"  unerwarteter Verlust: {by_out.get('unexpected_loss', 0)}, "
+        f"erwartete Formatumwandlung: {by_out.get('expected_conversion', 0)}",
+    ]
     for f in report.get("findings", [])[:15]:
         loc = f"Zeile {f['row']}, Spalte {f['column']!r}" if f["row"] > 0 else f["column"]
         lines.append(f"  [{f['category']}] {loc}: {f['message']}")
