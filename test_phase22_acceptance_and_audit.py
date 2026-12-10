@@ -23,6 +23,11 @@ import format_convert
 import format_convert_audit
 import format_convert_ui
 
+# Loopback TCP on the dev machine sometimes stalls for 10+ s (retransmits; seen with a
+# plain-socket probe without any app code, setup-notes/p24-b-format-converter.md), so
+# client timeouts must exceed the Windows SYN retransmit backoff (3+6+12 s).
+HTTP_TEST_TIMEOUT = 30
+
 ROOT = Path(__file__).resolve().parent
 CONV = ROOT / "format_convert.py"
 
@@ -224,7 +229,7 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
         }
         if headers:
             req_headers.update(headers)
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TEST_TIMEOUT)
         try:
             conn.request("POST", path, body=body, headers=req_headers)
             resp = conn.getresponse()
@@ -281,7 +286,7 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
 
     def test_aborted_request_and_reserved_upload_name_and_temp_cleanup(self):
         # 1. Aborted/truncated client socket mid-POST must not wedge or crash the server
-        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=HTTP_TEST_TIMEOUT)
         try:
             req = (
                 f"POST /api/convert HTTP/1.1\r\n"
@@ -295,7 +300,7 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
             sock.close()
 
         # Server remains healthy immediately after aborted connection
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TEST_TIMEOUT)
         try:
             conn.request("GET", "/api/matrix")
             resp = conn.getresponse()

@@ -16,6 +16,11 @@ from pathlib import Path
 import format_convert
 import format_convert_ui
 
+# Loopback TCP on the dev machine sometimes stalls for 10+ s (retransmits; seen with a
+# plain-socket probe without any app code, setup-notes/p24-b-format-converter.md), so
+# client timeouts must exceed the Windows SYN retransmit backoff (3+6+12 s).
+HTTP_TEST_TIMEOUT = 30
+
 ROOT = Path(__file__).resolve().parent
 CONV = ROOT / "format_convert.py"
 
@@ -381,13 +386,13 @@ class Phase20InspectBatchAndUITests(unittest.TestCase):
         base = f"http://127.0.0.1:{port}"
         try:
             # 1. GET /
-            with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            with urllib.request.urlopen(f"{base}/", timeout=HTTP_TEST_TIMEOUT) as resp:
                 self.assertEqual(resp.status, 200)
                 html = resp.read().decode("utf-8")
                 self.assertIn("Format Converter", html)
 
             # 2. GET /api/matrix
-            with urllib.request.urlopen(f"{base}/api/matrix", timeout=5) as resp:
+            with urllib.request.urlopen(f"{base}/api/matrix", timeout=HTTP_TEST_TIMEOUT) as resp:
                 matrix = json.loads(resp.read().decode("utf-8"))
                 self.assertIn(".csv", matrix["inputs"])
 
@@ -399,7 +404,7 @@ class Phase20InspectBatchAndUITests(unittest.TestCase):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=HTTP_TEST_TIMEOUT) as resp:
                 insp = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(insp["can_convert"])
                 self.assertEqual(insp["inputs"][0]["delimiter"], ";")
@@ -412,7 +417,7 @@ class Phase20InspectBatchAndUITests(unittest.TestCase):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
+            with urllib.request.urlopen(req2, timeout=HTTP_TEST_TIMEOUT) as resp:
                 conv = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(conv["status"], "ok")
                 self.assertEqual(conv["filename"], "test.json")
@@ -429,7 +434,7 @@ class Phase20InspectBatchAndUITests(unittest.TestCase):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req3, timeout=5) as resp:
+            with urllib.request.urlopen(req3, timeout=HTTP_TEST_TIMEOUT) as resp:
                 bsum = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(bsum["succeeded"], 1)
                 self.assertEqual(bsum["failed"], 0)

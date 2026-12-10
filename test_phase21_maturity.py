@@ -17,6 +17,11 @@ from pathlib import Path
 import format_convert
 import format_convert_ui
 
+# Loopback TCP on the dev machine sometimes stalls for 10+ s (retransmits; seen with a
+# plain-socket probe without any app code, setup-notes/p24-b-format-converter.md), so
+# client timeouts must exceed the Windows SYN retransmit backoff (3+6+12 s).
+HTTP_TEST_TIMEOUT = 30
+
 ROOT = Path(__file__).resolve().parent
 CONV = ROOT / "format_convert.py"
 
@@ -62,7 +67,7 @@ class Phase21LocalSecurityTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _raw_request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TEST_TIMEOUT)
         try:
             conn.putrequest(method, path, skip_host=bool(headers and "Host" in headers))
             req_headers = dict(headers or {})
