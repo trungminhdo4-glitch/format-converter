@@ -25,11 +25,15 @@ AUDIT_LIMITATIONS = [
     "XLSX formula cells are compared by cached values (data_only=True), not formula expressions.",
     "Rows and columns are matched by position, not by header name; reordered columns show as "
     "structure_drift plus value_mismatch.",
-    "Each finding carries an outcome: unexpected_loss (value, digits, zeros, time or structure changed), "
-    "expected_conversion (same value in the target format's representation, e.g. CSV strings, "
-    "null as empty cell, 1.0 vs 1.00). intended_change is never assigned automatically: the audit "
-    "cannot know user intent, so deliberate edits appear as unexpected_loss. not_checkable marks "
-    "skipped non-tabular targets.",
+    "Each finding carries an outcome: unexpected_loss (value, digits, zeros, time, text or structure "
+    "changed), expected_conversion (same value in the target format's representation, e.g. number "
+    "as CSV string, null as empty cell, 1 vs 1.0). A text cell rewritten to another spelling of the "
+    "same number (\"1.10\" -> \"1.1\") is unexpected_loss, because cell text is kept as is. "
+    "intended_change is never assigned automatically: the audit cannot know user intent, so "
+    "deliberate edits appear as unexpected_loss. not_checkable marks skipped non-tabular targets.",
+    "JSON: a missing key and an explicit null both read as null, so the audit cannot tell them apart.",
+    "Status and exit code stay category-based: any finding, even expected_conversion only, gives "
+    "status 'findings' and exit 1 for standalone --audit; with -o the exit code is the conversion's.",
 ]
 
 OUTCOMES = ("unexpected_loss", "expected_conversion", "intended_change", "not_checkable")
@@ -39,11 +43,20 @@ def _outcome(category: str, severity: str, message: str) -> str:
     """Map a symptom category to one of OUTCOMES (status/exit codes stay category-based)."""
     if category in ("type_coercion", "null_empty_conflation"):
         return "expected_conversion"
-    if category == "precision_loss" and severity == "warning":
-        return "expected_conversion"  # numerically equal, only digits/format differ
     if category == "date_timezone_shift" and message.startswith("Datum zu Zeitstempel erweitert"):
         return "expected_conversion"
     return "unexpected_loss"
+
+
+
+def skipped_summary() -> dict:
+    """Summary block of a skipped (not checkable) audit."""
+    return {
+        "total_findings": 0,
+        "by_category": {cat: 0 for cat in _CATEGORIES},
+        "by_outcome": {name: int(name == "not_checkable") for name in OUTCOMES},
+    }
+
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(
@@ -464,11 +477,7 @@ def audit_tabular(
                 ),
                 "source": {"path": str(src), "suffix": src_suf},
                 "target": {"path": str(dst), "suffix": dst_suf},
-                "summary": {
-                    "total_findings": 0,
-                    "by_category": {cat: 0 for cat in _CATEGORIES},
-                    "by_outcome": {name: int(name == "not_checkable") for name in OUTCOMES},
-                },
+                "summary": skipped_summary(),
                 "findings": [],
                 "truncated": False,
                 "limitations": list(AUDIT_LIMITATIONS),

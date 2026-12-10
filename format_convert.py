@@ -509,10 +509,20 @@ def _validate_flat_json_record(item: object, label: str) -> dict[str, object]:
     return item
 
 
+def _unique_json_object(pairs):
+    """object_pairs_hook: json.loads would silently keep only the last duplicate key."""
+    item = {}
+    for key, value in pairs:
+        if key in item:
+            fail(f"JSON-Objekt enthaelt den Schluessel {key!r} doppelt")
+        item[key] = value
+    return item
+
+
 def read_json_records(path: Path, suffix: str) -> list[dict[str, object]]:
     if suffix == ".json":
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object)
         except UnicodeDecodeError:
             fail(f"{path.name}: JSON-Eingabe muss UTF-8 sein")
         except json.JSONDecodeError as exc:
@@ -532,7 +542,7 @@ def read_json_records(path: Path, suffix: str) -> list[dict[str, object]]:
             if not raw_line.strip():
                 continue
             try:
-                item = json.loads(raw_line)
+                item = json.loads(raw_line, object_pairs_hook=_unique_json_object)
             except json.JSONDecodeError as exc:
                 fail(f"{path.name}: fehlerhaftes JSONL (Zeile {line_number}, Spalte {exc.colno})")
             records.append(_validate_flat_json_record(item, f"JSONL: Zeile {line_number}"))
@@ -1337,10 +1347,11 @@ def main(argv=None):
         if len(args.inputs) == 1:
             report["audit"] = audit_tabular(args.inputs[0], report["output"], sheet=args.sheet, capture_errors=False)
         else:
+            import format_convert_audit
             report["audit"] = {
                 "status": "skipped",
                 "reason": "Roundtrip-Audit gilt nur fuer Einzeldatei-Tabellenkonvertierungen.",
-                "summary": {"total_findings": 0, "by_category": {}},
+                "summary": format_convert_audit.skipped_summary(),
                 "findings": [],
                 "truncated": False,
             }

@@ -265,9 +265,11 @@ class AuditOutcomeTests(Tmp):
         audit = self._audit(str(a), str(b))
         by = {f["column"]: f["outcome"] for f in audit["findings"]}
         self.assertEqual(by["PLZ"], "unexpected_loss")       # leading zeros lost
-        self.assertEqual(by["v"], "expected_conversion")     # 1.0 == 1.00
+        # p24: both cells are text and cell text is kept as is, so "1.0" -> "1.00" is a
+        # changed value (cf. "1.10" -> "1.1"), not a representation change.
+        self.assertEqual(by["v"], "unexpected_loss")
         self.assertEqual(by["w"], "unexpected_loss")         # value changed
-        self.assertEqual(audit["summary"]["by_outcome"]["unexpected_loss"], 2)
+        self.assertEqual(audit["summary"]["by_outcome"]["unexpected_loss"], 3)
 
     def test_non_tabular_target_is_not_checkable(self):
         src = self.d / "m.csv"
