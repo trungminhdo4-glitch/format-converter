@@ -1,13 +1,29 @@
 # format-converter
 
-Offline, fail-closed file format converter. One CLI for the conversions
-school and office work actually needs — nothing more.
+Offline, fail-closed file format converter. One CLI (plus an optional zero-dependency local web UI) for the conversions school and office work actually needs — with explicit data-integrity diagnostics instead of silent data loss.
+
+## Quickstart & Local Launch
+
+Run directly from a checkout (no installation required if dependencies are installed):
 
 ```bash
-python format_convert.py EINGABE -o AUSGABE [--overwrite] [--sheet BLATT]
-python format_convert.py --list   # supported matrix as JSON
+python -m format_convert --ui --open          # launch local offline web UI in browser (127.0.0.1:8765)
+python -m format_convert --list               # show supported conversion matrix as JSON
+python format_convert.py EINGABE -o AUSGABE [--overwrite] [--sheet BLATT] [--audit] [--json]
+python format_convert.py QUELLE.json ZIEL.csv --audit [--json]
+python format_convert.py EINGABE --inspect [--to .json] [--sheet BLATT] [--preview-rows 5] [--json]
+python format_convert.py datei1.csv datei2.csv --batch --to .json --output-dir ./out [--overwrite] [--fail-fast] [--json]
 python format_convert.py Mappe.xlsx --list-sheets
 python format_convert.py Mappe.xlsx -o Daten.csv --sheet "Daten 2026"
+python format_convert.py Seite1.png Seite2.jpg -o Scan.pdf
+```
+
+Or install locally as an editable package with console entry points (`pyproject.toml`):
+
+```bash
+pip install -e .
+format-convert --ui --open
+format-convert-ui --port 8765 --open
 ```
 
 ## Matrix
@@ -21,11 +37,11 @@ python format_convert.py Mappe.xlsx -o Daten.csv --sheet "Daten 2026"
 | `.jsonl` | `.xlsx`, `.csv`, `.json`, `.md`, `.txt`, `.pdf` |
 | `.xlsx` | `.csv`, `.json`, `.jsonl`, `.md`, `.txt`, `.pdf` (`--sheet` selects a sheet, default: active) |
 | `.docx` | `.txt`, `.md`, `.pdf` (text + headings; complex layout is not preserved) |
-| `.png` / `.jpg` | `.pdf` (one image per page) |
+| `.png` / `.jpg` / `.jpeg` | `.pdf` (one image per page; multiple images can be combined) |
 | `.pdf` + `.pdf` | `.pdf` (merge; single `.pdf` → `.pdf` copies) |
 
 CSV input: UTF-8 (with or without BOM) or Windows-1252, as German Excel saves
-"CSV (Trennzeichen-getrennt)"; the separator (`,` `;` or TAB) is the most frequent one
+"CSV (Trennzeichen-getrennt)"; the separator (`,` `;` TAB or `|`) is the most frequent one
 outside quotes in the first record after any empty leading lines (tie: `,`).
 UTF-16 CSV ("Unicode-Text") is refused with
 exit code 2 — save as "CSV UTF-8". Cell values stay text (`12,50` is not converted).
@@ -49,10 +65,24 @@ in the header row and reject data rows with more columns than the header (preven
 silent column overwrite or truncation). XLSX dates and timestamps are serialized as
 ISO-8601 strings.
 
-`--list-sheets` prints a JSON array of worksheet names in workbook order.
-Pass a name to `--sheet` to select that worksheet. XLSX-to-CSV export writes
-rows as it reads them, so it can export large worksheets without holding all
-their rows in memory.
+## Data Integrity & Edge-Case Behavior
+
+- **CSV delimiters & encodings**: Detects `,`, `;`, `TAB`, and `|` from the first record outside quotes (tie: `,`). Reads UTF-8, UTF-8-BOM (also for `.json`/`.jsonl`), Windows-1252 (German Excel), and Latin-1, surfacing a diagnostic when legacy encodings are normalized to UTF-8. UTF-16 ("Unicode-Text") and binary files with NUL bytes are refused with exit code 2.
+- **Leading zeros & literal strings**: Cell values stay text (`01067`, `00123`, `12,50` are not coerced). In XLSX output, strings from CSV/JSON are stored as literal text (`data_type="s"`), including `=1+2` and `#N/A`, with text number format (`@`) on leading-zero codes.
+- **Excel formulas vs cached values**: Formulas are inspected against their cached values. Cached formula exports emit `xlsx_formulas_cached` (formula logic is not preserved); uncached formulas (`None`) emit an explicit `xlsx_formulas_uncached` warning so missing results are never silently ignored.
+- **JSON tables, nulls, nested structures & precision**: Top-level scalars, non-object rows, invalid JSON syntax, and non-finite numbers (`NaN`, `Infinity`, `-Infinity`, `1e999`) are refused atomically with exit code 2. Nested JSON objects/arrays are refused (exit code 2) instead of being flattened or serialized. JSON `null` values export as empty cells (never literal `"None"`) with a `null_flattened` warning. Integers exceeding IEEE-754 exact precision (`> 2^53`) emit `xlsx_precision_loss` when targeting `.xlsx`.
+- **Dates & timestamps**: Date/time cells from `.xlsx` export as ISO 8601 strings in both `.json` and `.csv`.
+- **Large tables**: Both `.xlsx` → `.csv` and `.csv` → `.xlsx` stream rows (`read_only=True` / `write_only=True`) to bound memory usage.
+- **PDF tables & text**: Multi-page tables repeat bold column headers on every page break and include page numbers. Uses WinAnsi (CP1252) so `€` and German punctuation render cleanly, and emits `pdf_cell_truncated` / `pdf_chars_replaced` warnings whenever truncation or character substitution occurs.
+- **Images to PDF**: Automatically applies EXIF orientation (`ImageOps.exif_transpose`), flattens RGBA/LA/palette transparency onto a white background (emitting `image_alpha_flattened`), and adapts each page to portrait or landscape A4 for mixed image dimensions.
+- **Safety & atomicity**: Refuses audio, video, archives, executables, and unknown extensions with exit code 2. Existing outputs are never overwritten without `--overwrite`; missing parent directories fail cleanly without tracebacks; writes are atomic (temp + replace).
+
+## Preview, Batch & Local Offline UI
+
+- `--inspect [--to .ext] [--sheet NAME] [--preview-rows N] [--json]`: Inspects encoding, delimiter, sheets, dimensions, schema, preview rows/lines, blocking errors, and format-specific data-integrity warnings before converting.
+- `--batch --to .ext --output-dir DIR [--overwrite] [--fail-fast] [--json]`: Converts multiple files independently with **per-file atomic** error handling, filename collision protection, and a structured per-file summary. **Batch atomicity note**: batch mode is per-file atomic, *not* whole-batch transactional — if file 1 succeeds and file 2 fails, file 1's output remains in `DIR` while file 2 leaves no partial file (and any existing target for file 2 stays untouched).
+- `--ui [--port 8765] [--open]` (or `python -m format_convert_ui`): Starts a zero-dependency local HTTP UI bound strictly to `127.0.0.1` for drag-and-drop preview, integrity diagnostics, optional roundtrip-audit, single/multi-file conversion, and batch conversion.
+- `--audit` (with `-o AUSGABE` or standalone `QUELLE ZIEL --audit`): Compares tabular input vs output (`.csv`, `.json`, `.xlsx`) to detect stripped leading zeros, IEEE-754 numeric precision loss, `NULL`/empty-string conflation, date/timezone shifts, silent type coercions, and structural drift. Standalone `--audit` exits `0` when clean and `1` when findings are detected.
 
 Markdown tables keep literal `|` characters and embedded line breaks inside
 their original cells using HTML entities and `<br>`. Backticks and escaping
@@ -62,6 +92,13 @@ an inline code span. `.txt` export is unchanged.
 Deliberately refused with exit code 2: audio, video, archives,
 executables, and any unknown extension. Existing output files are never
 overwritten without `--overwrite`. Writes are atomic (temp + replace).
+
+## Local Security Model
+
+- **Loopback-only binding**: `create_server()` refuses non-loopback bind hosts (only `127.0.0.1`, `localhost`, `::1` allowed); CLI binds `127.0.0.1`.
+- **DNS rebinding & CSRF protection**: Every HTTP request validates the `Host` header against loopback + active port; state-changing `POST` endpoints additionally enforce `Content-Type: application/json`, `Origin` / `Referer` same-origin checks, and `Sec-Fetch-Site` checks.
+- **Upload, ZIP & path hardening**: Request bodies are capped at 50 MiB (`413 Payload Too Large`), uploads at 50 files / 40 MiB decoded, DOCX/XLSX ZIP containers at 100 MiB uncompressed / 2,000 entries (zip-bomb guard), `preview_rows` clamped to `1..100`, uploaded filenames and target extensions sanitized against path traversal, Windows reserved device names (`CON`, `NUL`, `AUX`, `COM1`..`LPT9`), trailing spaces/dots, NTFS ADS colons, drive-relative paths, and UNC network paths (`\\server\share`). Symlink or directory targets are refused.
+- **Safe atomic writes**: Conversions write to a private temporary directory beside the output and atomically rename/replace only after full success, cleaning up temporary files on error and leaving existing targets untouched if a source file is corrupt.
 
 ## Requirements
 
@@ -73,6 +110,9 @@ python-docx 1.2.0, Pillow 12.3.0, pypdf 6.20.1. No network access.
 ```bash
 python -m unittest discover -s . -p "test_*.py"   # offline
 ```
+
+The [quality pilot](pilot/README.md) replays historical regressions and
+records independent verification for queued agent changes.
 
 ## License
 
