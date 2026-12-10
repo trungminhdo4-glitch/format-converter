@@ -643,10 +643,36 @@ def _scan_xlsx_formulas(path: Path, sheet: str | None, checked: bytes) -> tuple[
     return formula_count, uncached_count, examples
 
 
+# A SpreadsheetML formula is an element named f (optionally prefixed). Text cannot
+# contain a raw "<", so a part without this tag holds no formula.
+_XLSX_FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?f[\s/>]")
+
+
+def _xlsx_may_contain_formulas(checked: bytes) -> bool:
+    """Cheap streaming byte scan of all parts; True if any formula element could exist."""
+    overlap = 64
+    with zipfile.ZipFile(io.BytesIO(checked)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            tail = b""
+            with zf.open(info) as member:
+                while chunk := member.read(_ZIP_VERIFY_CHUNK):
+                    window = tail + chunk
+                    if _XLSX_FORMULA_TAG.search(window):
+                        return True
+                    tail = window[-overlap:]
+    return False
+
+
 def _emit_xlsx_formula_diagnostics(path: Path, sheet: str | None, checked: bytes | None = None):
     if checked is None:
         checked = _check_zip_safety(path, "XLSX")
-    formula_count, uncached_count, examples = _scan_xlsx_formulas(path, sheet, checked)
+    if _xlsx_may_contain_formulas(checked):
+        # Two full parses (formulas and cached values): only when a formula can exist.
+        formula_count, uncached_count, examples = _scan_xlsx_formulas(path, sheet, checked)
+    else:
+        formula_count, uncached_count, examples = 0, 0, []
     if uncached_count > 0:
         sample = f" (z. B. {', '.join(examples)})" if examples else ""
         _emit_diagnostic(
