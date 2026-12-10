@@ -292,7 +292,8 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                         )
 
                 elif suf == ".xlsx":
-                    with fc.open_workbook(src, data_only=True) as wb:
+                    checked = fc._check_zip_safety(src, "XLSX")
+                    with fc.open_workbook(src, data_only=True, checked=checked) as wb:
                         sheets = [ws.title for ws in wb.worksheets]
                         ws = fc._select_worksheet(wb, sheet)
                         active_sheet = ws.title
@@ -317,7 +318,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                                     date_cells += 1
                                 elif fc._has_leading_zero_code(v):
                                     leading_zeros += 1
-                    formula_count, uncached_count = fc._emit_xlsx_formula_diagnostics(src, sheet)
+                    formula_count, uncached_count = fc._emit_xlsx_formula_diagnostics(src, sheet, checked)
                     dup_headers = sorted({h for h in header if header.count(h) > 1})
                     empty_headers = sum(1 for h in header if h == "")
                     schema = {

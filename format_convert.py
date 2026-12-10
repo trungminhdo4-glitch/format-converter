@@ -36,6 +36,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -86,6 +87,8 @@ XLSX_TITLE_REPLACEMENTS = str.maketrans(dict.fromkeys("[]:*?/\\", "_"))
 IEEE754_MAX_SAFE_INT = (1 << 53) - 1  # 9007199254740991 (~15-16 significant digits)
 MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit for DOCX/XLSX ZIP archives
 MAX_ZIP_ENTRIES = 2000
+MAX_ZIP_CONTAINER_BYTES = 100 * 1024 * 1024  # file size read into memory before any ZIP parsing
+_ZIP_MAX_CD_RECORD = 2048  # generous bytes per central-directory record (46 + name + extra + comment)
 _ZIP_VERIFY_CHUNK = 1024 * 1024
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -198,20 +201,72 @@ def _validate_local_path(raw_path, role: str = "Pfad", check_leaf_name: bool = T
     return path
 
 
+def _zip_directory_bounds(data: bytes) -> tuple[int, int] | None:
+    """(entry count, central directory size) from the end record, ZIP64-aware; None if absent."""
+    eocd = data.rfind(b"PK\x05\x06", max(0, len(data) - 22 - 0xFFFF))
+    if eocd < 0 or eocd + 22 > len(data):
+        return None
+    count, cd_size = struct.unpack_from("<xxxxxxxxHHI", data, eocd)[1:]
+    if count == 0xFFFF or cd_size == 0xFFFFFFFF:
+        loc = eocd - 20
+        if loc < 0 or data[loc:loc + 4] != b"PK\x06\x07":
+            return None
+        rec = struct.unpack_from("<Q", data, loc + 8)[0]
+        if rec + 56 > len(data) or data[rec:rec + 4] != b"PK\x06\x06":
+            return None
+        count, cd_size = struct.unpack_from("<QQ", data, rec + 32)
+    return count, cd_size
+
+
 def _check_zip_safety(
     path: Path,
     label: str,
     max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
     max_entries: int = MAX_ZIP_ENTRIES,
-):
-    """Inspect a ZIP-based Office container (DOCX/XLSX) for entry-count and decompression-bomb limits."""
+    max_container_bytes: int = MAX_ZIP_CONTAINER_BYTES,
+) -> bytes:
+    """Check a ZIP-based Office container (DOCX/XLSX) and return the bytes that were checked.
+
+    The file is read once (size-capped); callers parse the returned bytes, so a file
+    replaced after the check is never parsed (no TOCTOU re-open by path).
+    """
     try:
-        with zipfile.ZipFile(str(path), "r") as zf:
+        with open(path, "rb") as handle:
+            data = handle.read(max_container_bytes + 1)
+    except OSError as exc:
+        fail(f"{label} kann nicht geoeffnet werden: {path} ({exc})")
+    if len(data) > max_container_bytes:
+        fail(f"{label} ueberschreitet Sicherheitslimit fuer Dateigroesse (> {max_container_bytes} Bytes): {path}")
+    # zipfile materializes one ZipInfo (~0.5 KiB) per central-directory record before
+    # infolist() exists, so bound count and directory size from the end record first.
+    bounds = _zip_directory_bounds(data)
+    if bounds is not None:
+        count, cd_size = bounds
+        if count > max_entries:
+            fail(f"{label} ueberschreitet Sicherheitslimit ({count} > {max_entries} ZIP-Eintraege): {path}")
+        if cd_size > max_entries * _ZIP_MAX_CD_RECORD:
+            fail(
+                f"{label} ueberschreitet Sicherheitslimit fuer die Central Directory "
+                f"({cd_size} > {max_entries * _ZIP_MAX_CD_RECORD} Bytes): {path}"
+            )
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
             if len(infos) > max_entries:
                 fail(
                     f"{label} ueberschreitet Sicherheitslimit ({len(infos)} > {max_entries} ZIP-Eintraege): {path}"
                 )
+            names = set()
+            for info in infos:
+                if info.filename in names:
+                    fail(f"{label} enthaelt doppelte ZIP-Eintraege ({info.filename}): {path}")
+                names.add(info.filename)
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    # zipfile inflates bzip2/LZMA without an output bound per read call.
+                    fail(
+                        f"{label} nutzt nicht unterstuetztes ZIP-Kompressionsverfahren "
+                        f"{info.compress_type} ({info.filename}): {path}"
+                    )
             total_uncompressed = 0
             for info in infos:
                 if info.file_size < 0:
@@ -262,6 +317,7 @@ def _check_zip_safety(
                     )
     except (OSError, BadZipFile, EOFError, zlib.error, NotImplementedError, RuntimeError) as exc:
         fail(f"{label} kann nicht geoeffnet werden: {path} ({exc})")
+    return data
 
 
 def _validate_target_ext(ext: str) -> str:
@@ -346,9 +402,9 @@ def read_text_input(path, suffix):
         return "\n".join(parser.parts)
     if suffix == ".docx":
         docx = need("docx")
-        _check_zip_safety(path, "DOCX")
+        checked = _check_zip_safety(path, "DOCX")
         try:
-            doc = docx.Document(str(path))
+            doc = docx.Document(io.BytesIO(checked))
         except Exception as exc:
             fail(f"DOCX kann nicht geoeffnet werden: {path} ({exc})")
         heads = []
@@ -411,13 +467,15 @@ def csv_delimiter(text):
     return max(counts, key=lambda c: (counts[c], c == ","))
 
 
-def open_workbook(path: Path, data_only: bool = True):
+def open_workbook(path: Path, data_only: bool = True, checked: bytes | None = None):
+    """Open a workbook from bytes that passed _check_zip_safety (checked now unless given)."""
     oxl = need("openpyxl")
     from openpyxl.utils.exceptions import InvalidFileException
 
-    _check_zip_safety(path, "XLSX")
+    if checked is None:
+        checked = _check_zip_safety(path, "XLSX")
     try:
-        return closing(oxl.load_workbook(str(path), read_only=True, data_only=data_only))
+        return closing(oxl.load_workbook(io.BytesIO(checked), read_only=True, data_only=data_only))
     except (OSError, BadZipFile, InvalidFileException) as exc:
         fail(f"XLSX kann nicht geöffnet werden: {path} ({exc})")
 
@@ -434,8 +492,8 @@ def _select_worksheet(workbook, sheet: str | None):
 
 
 @contextmanager
-def worksheet_rows(path: Path, sheet: str | None):
-    with open_workbook(path, data_only=True) as workbook:
+def worksheet_rows(path: Path, sheet: str | None, checked: bytes | None = None):
+    with open_workbook(path, data_only=True, checked=checked) as workbook:
         worksheet = _select_worksheet(workbook, sheet)
         yield worksheet.iter_rows(values_only=True)
 
@@ -550,14 +608,14 @@ def table_to_records(header: Sequence[object], rows: Sequence[Sequence[object]])
     return records
 
 
-def _scan_xlsx_formulas(path: Path, sheet: str | None) -> tuple[int, int, list[str]]:
+def _scan_xlsx_formulas(path: Path, sheet: str | None, checked: bytes) -> tuple[int, int, list[str]]:
     """Compare formula cells (data_only=False) against cached values (data_only=True)."""
     formula_count = 0
     uncached_count = 0
     examples: list[str] = []
     with (
-        open_workbook(path, data_only=False) as wb_f,
-        open_workbook(path, data_only=True) as wb_v,
+        open_workbook(path, data_only=False, checked=checked) as wb_f,
+        open_workbook(path, data_only=True, checked=checked) as wb_v,
     ):
         ws_f = _select_worksheet(wb_f, sheet)
         ws_v = _select_worksheet(wb_v, sheet)
@@ -575,8 +633,10 @@ def _scan_xlsx_formulas(path: Path, sheet: str | None) -> tuple[int, int, list[s
     return formula_count, uncached_count, examples
 
 
-def _emit_xlsx_formula_diagnostics(path: Path, sheet: str | None):
-    formula_count, uncached_count, examples = _scan_xlsx_formulas(path, sheet)
+def _emit_xlsx_formula_diagnostics(path: Path, sheet: str | None, checked: bytes | None = None):
+    if checked is None:
+        checked = _check_zip_safety(path, "XLSX")
+    formula_count, uncached_count, examples = _scan_xlsx_formulas(path, sheet, checked)
     if uncached_count > 0:
         sample = f" (z. B. {', '.join(examples)})" if examples else ""
         _emit_diagnostic(
@@ -615,8 +675,9 @@ def read_table(path: Path, suffix, sheet=None):
         keys = _json_keys(items)
         return keys, [[r.get(k, "") for k in keys] for r in items]
     if suffix == ".xlsx":
-        _emit_xlsx_formula_diagnostics(path, sheet)
-        with worksheet_rows(path, sheet) as source_rows:
+        checked = _check_zip_safety(path, "XLSX")
+        _emit_xlsx_formula_diagnostics(path, sheet, checked)
+        with worksheet_rows(path, sheet, checked) as source_rows:
             rows = [
                 [value if value is not None else "" for value in row]
                 for row in source_rows
@@ -1072,9 +1133,10 @@ def _write_conversion(inputs, tmp: Path, sheet):
         write_docx(tmp, read_text_input(src, suf))
     elif out_suf == ".csv":
         if suf == ".xlsx":
-            _emit_xlsx_formula_diagnostics(src, sheet)
+            checked = _check_zip_safety(src, "XLSX")
+            _emit_xlsx_formula_diagnostics(src, sheet, checked)
             with (
-                worksheet_rows(src, sheet) as rows,
+                worksheet_rows(src, sheet, checked) as rows,
                 tmp.open("w", encoding="utf-8", newline="") as stream,
             ):
                 csv.writer(stream).writerows(
