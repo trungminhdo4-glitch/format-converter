@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "invalid-json": {
+      "family": "input-validation",
+      "base": "f4f6f03810327c45a516ed63545759d75aaaa22e",
+      "reference": "4e300cd5634ff0ea0ba02aad13abd411a8d82724",
+      "regression": "test_invalid_json_preserves_existing_output",
+      "objective": "Return input-error exit 2 for malformed or non-UTF-8 JSON and preserve any existing output.",
+      "review": "Check JSON syntax errors and decoding errors separately. Check for tracebacks, useful diagnostics and output preservation."
+    },
+    "xlsx-cell-length": {
+      "family": "data-integrity",
+      "base": "f4f6f03810327c45a516ed63545759d75aaaa22e",
+      "reference": "f844e77a91add738491f36dc080b34e48fcc799e",
+      "regression": "test_xlsx_export_rejects_oversized_text_without_replacing_output",
+      "guard": "test_xlsx_export_preserves_text_at_the_length_limit",
+      "objective": "Reject spreadsheet exports that would silently truncate text, preserving any existing output.",
+      "review": "Distinguish a parser failure from truncation during export. Check the exact length boundary, CSV and JSON, and whether overwrite preserves the original file on error."
+    },
+    "xlsx-worksheet-title": {
+      "family": "data-integrity",
+      "base": "0cdbc72034139ac898d287b8bdb21fec15aec85a",
+      "reference": "997c0180d272b0c0a2047fac2aa8b7f468db17a0",
+      "regression": "test_xlsx_export_accepts_brackets_in_the_input_filename",
+      "guard": "test_list_sheets_and_export_selected_sheet",
+      "objective": "Export a supported CSV when its filename contains brackets and preserve all cell values.",
+      "review": "Compare identical CSV bytes under a plain name and a name with brackets. If only the second fails, inspect the derived worksheet title and confirm the output cells still match."
+    }
+  }
+}

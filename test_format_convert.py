@@ -500,6 +500,23 @@ class FormatConvertTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("| Schäfer | Gießen |", out.read_text(encoding="utf-8"))
 
+    def test_csv_semicolon_after_multiline_quoted_header(self):
+        from openpyxl import load_workbook
+
+        src = self.d / "multiline.csv"
+        src.write_bytes(b'"Titel\r\nFortsetzung";Wert\r\nAlpha;42\r\n')
+        out = self.d / "multiline.xlsx"
+        result = run(str(src), "-o", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        workbook = load_workbook(out)
+        try:
+            self.assertEqual(
+                list(workbook["multiline"].values),
+                [("Titel\r\nFortsetzung", "Wert"), ("Alpha", "42")],
+            )
+        finally:
+            workbook.close()
+
     def test_csv_utf16_refused_cleanly(self):
         src = self.d / "u16.csv"
         src.write_bytes("Name;Ort\r\nA;B\r\n".encode("utf-16"))
@@ -719,6 +736,250 @@ class FormatConvertTests(unittest.TestCase):
                 self.assertIn(diagnostic, res.stderr)
                 self.assertNotIn("Traceback", res.stderr)
                 self.assertEqual(out.read_text(encoding="utf-8"), "keep\n1\n")
+
+
+class JsonTableShapeTests(unittest.TestCase):
+    def test_json_non_record_rows_fail_without_partial_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, payload in enumerate(([1, 2, 3], [{"a": 1}, 2], "text", None, True, 5, [{"a": 1}, None])):
+                with self.subTest(payload=payload):
+                    source = root / f"invalid-{index}.json"
+                    source.write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"invalid-{index}.md"
+                    result = run(str(source), "-o", str(output))
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Objekt", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(output.exists())
+            self.assertTrue(all(path.suffix == ".json" for path in root.iterdir()))
+
+    def test_json_invalid_shape_preserves_existing_targets_on_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "mixed.json"
+            source.write_text('[{"name":"Ada"},"discarded"]', encoding="utf-8")
+            for suffix in (".md", ".txt", ".xlsx"):
+                with self.subTest(suffix=suffix):
+                    output = root / ("existing" + suffix)
+                    output.write_bytes(b"existing destination must survive")
+                    result = run(str(source), "-o", str(output), "--overwrite")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(output.read_bytes(), b"existing destination must survive")
+
+    def test_json_single_record_and_record_list_still_convert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, payload in enumerate(({"name": "Ada", "score": 1}, [{"name": "Ada", "score": 1}, {"name": "Lin"}])):
+                with self.subTest(payload=payload):
+                    source = root / f"records-{index}.json"
+                    source.write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"records-{index}.md"
+                    result = run(str(source), "-o", str(output))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    text = output.read_text(encoding="utf-8")
+                    self.assertIn("| name | score |", text)
+                    self.assertIn("| Ada | 1 |", text)
+                    if isinstance(payload, list):
+                        self.assertIn("| Lin |  |", text)
+
+    def test_json_nonfinite_numbers_fail_at_any_depth_without_committing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+                for template in ('{"value":TOKEN}', '{"nested":{"values":[TOKEN]}}'):
+                    with self.subTest(token=token, template=template):
+                        source = root / "nonfinite.json"
+                        source.write_text(template.replace("TOKEN", token), encoding="utf-8")
+                        fresh = root / "fresh.xlsx"
+                        result = run(str(source), "-o", str(fresh))
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        # Flat values name the nonfinite number; nested containers are
+                        # refused first as nested cell values (upstream #9 semantics).
+                        expected = "nicht endliche Zahl" if template == '{"value":TOKEN}' else "verschachtelten Zellwert"
+                        self.assertIn(expected, result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertFalse(fresh.exists())
+                        existing = root / "existing.md"
+                        existing.write_bytes(b"existing destination must survive")
+                        result = run(str(source), "-o", str(existing), "--overwrite")
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(existing.read_bytes(), b"existing destination must survive")
+                        self.assertEqual(set(root.iterdir()), {source, existing})
+
+
+class TabularJsonAndImageMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_matrix_includes_tabular_json_csv_pdf_routes(self):
+        p = run("--list")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        inputs = json.loads(p.stdout)["inputs"]
+        self.assertIn(".json", inputs[".csv"])
+        self.assertIn(".pdf", inputs[".csv"])
+        self.assertIn(".csv", inputs[".json"])
+        self.assertIn(".pdf", inputs[".json"])
+        self.assertIn(".json", inputs[".xlsx"])
+
+    def test_csv_to_json_and_back_preserves_german_values_and_short_rows(self):
+        src = self.d / "daten.csv"
+        src.write_bytes("Name;Betrag;Code\nMüller;12,50;0042\nAda;9,00\n".encode())
+        out_json = self.d / "daten.json"
+        p = run(str(src), "-o", str(out_json))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        records = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(
+            records,
+            [
+                {"Name": "Müller", "Betrag": "12,50", "Code": "0042"},
+                {"Name": "Ada", "Betrag": "9,00", "Code": ""},
+            ],
+        )
+        back_csv = self.d / "daten-back.csv"
+        p2 = run(str(out_json), "-o", str(back_csv))
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        with back_csv.open(encoding="utf-8", newline="") as stream:
+            self.assertEqual(
+                list(csv.reader(stream)),
+                [
+                    ["Name", "Betrag", "Code"],
+                    ["Müller", "12,50", "0042"],
+                    ["Ada", "9,00", ""],
+                ],
+            )
+
+    def test_csv_to_json_refuses_duplicate_empty_headers_and_wide_rows_atomically(self):
+        cases = (
+            ("dup.csv", "Name,Name\nAda,Lin\n", "Doppelter Spaltenname"),
+            ("blank.csv", "Name,\nAda,1\n", "Leerer Spaltenname"),
+            ("wide.csv", "Name,Wert\nAda,1,EXTRA\n", "mehr Spalten"),
+        )
+        for filename, content, expected_msg in cases:
+            with self.subTest(filename=filename):
+                src = self.d / filename
+                src.write_text(content, encoding="utf-8")
+                out = self.d / f"{src.stem}.json"
+                out.write_text('{"keep": true}', encoding="utf-8")
+                p = run(str(src), "-o", str(out), "--overwrite")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(expected_msg, p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8"), '{"keep": true}')
+
+    def test_xlsx_to_json_with_sheet_selection_dates_and_numbers(self):
+        import datetime
+
+        import openpyxl
+
+        src = self.d / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        assert ws is not None
+        ws.title = "Ignorieren"
+        ws.append(["X"])
+        ws2 = wb.create_sheet("Umsatz 2026")
+        ws2.append(["Name", "Betrag", "Aktiv", "Datum", "Notiz"])
+        ws2.append(["Ada", 42.5, True, datetime.date(2026, 12, 9), None])
+        ws2.append(["Lin", 10, False, datetime.datetime(2026, 12, 9, 14, 30), "OK"])
+        wb.save(str(src))
+
+        out = self.d / "umsatz.json"
+        p = run(str(src), "-o", str(out), "--sheet", "Umsatz 2026")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        records = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(
+            records,
+            [
+                {
+                    "Name": "Ada",
+                    "Betrag": 42.5,
+                    "Aktiv": True,
+                    "Datum": "2026-12-09T00:00:00",
+                    "Notiz": "",
+                },
+                {
+                    "Name": "Lin",
+                    "Betrag": 10,
+                    "Aktiv": False,
+                    "Datum": "2026-12-09T14:30:00",
+                    "Notiz": "OK",
+                },
+            ],
+        )
+
+    def test_json_to_csv_handles_sparse_keys_refuses_nested_values_and_empty_array(self):
+        src = self.d / "nested.json"
+        src.write_text(json.dumps([{"id": 1, "tags": ["a", "b"]}]), encoding="utf-8")
+        refused = self.d / "nested.csv"
+        p = run(str(src), "-o", str(refused))
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("verschachtelten Zellwert", p.stderr)
+        self.assertFalse(refused.exists())
+
+        src.write_text(json.dumps([{"id": 1, "name": "Ada"}, {"id": 2, "extra": None}]), encoding="utf-8")
+        out = self.d / "sparse.csv"
+        p = run(str(src), "-o", str(out))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with out.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+        self.assertEqual(rows, [["id", "name", "extra"], ["1", "Ada", ""], ["2", "", ""]])
+
+        empty_src = self.d / "empty.json"
+        empty_src.write_text("[]", encoding="utf-8")
+        empty_out = self.d / "empty.csv"
+        p_empty = run(str(empty_src), "-o", str(empty_out))
+        self.assertEqual(p_empty.returncode, 0, p_empty.stderr)
+        self.assertEqual(empty_out.read_text(encoding="utf-8"), "")
+
+    def test_csv_and_json_to_pdf(self):
+        from pypdf import PdfReader
+
+        csv_src = self.d / "table.csv"
+        csv_src.write_text("Name,Score\nAda,100\n", encoding="utf-8")
+        csv_pdf = self.d / "table-csv.pdf"
+        p1 = run(str(csv_src), "-o", str(csv_pdf))
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(len(PdfReader(str(csv_pdf)).pages), 1)
+
+        json_src = self.d / "table.json"
+        json_src.write_text('[{"Name": "Ada", "Score": 100}]', encoding="utf-8")
+        json_pdf = self.d / "table-json.pdf"
+        p2 = run(str(json_src), "-o", str(json_pdf))
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(len(PdfReader(str(json_pdf)).pages), 1)
+
+    def test_multi_image_to_pdf_merge_and_corrupt_image_refusal(self):
+        from PIL import Image
+        from pypdf import PdfReader
+
+        img1 = self.d / "page1.png"
+        img2 = self.d / "page2.jpg"
+        img3 = self.d / "page3.jpeg"
+        Image.new("RGB", (60, 40), "red").save(img1)
+        Image.new("RGB", (40, 60), "green").save(img2)
+        Image.new("RGB", (50, 50), "blue").save(img3)
+
+        album = self.d / "album.pdf"
+        p = run(str(img1), str(img2), str(img3), "-o", str(album))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(PdfReader(str(album)).pages), 3)
+
+        corrupt = self.d / "broken.png"
+        corrupt.write_bytes(b"not a real png image")
+        p_bad = run(str(img1), str(corrupt), "-o", str(album), "--overwrite")
+        self.assertEqual(p_bad.returncode, 2, p_bad.stderr)
+        self.assertIn("Bild kann nicht gelesen werden", p_bad.stderr)
+        self.assertNotIn("Traceback", p_bad.stderr)
+        self.assertEqual(len(PdfReader(str(album)).pages), 3)
+
+        p_mixed = run(str(album), str(img1), "-o", str(self.d / "mixed.pdf"))
+        self.assertEqual(p_mixed.returncode, 2, p_mixed.stderr)
+        self.assertIn("Mehrere Eingaben", p_mixed.stderr)
 
 
 if __name__ == "__main__":
