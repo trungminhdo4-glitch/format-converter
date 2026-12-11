@@ -39,6 +39,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from html import escape
@@ -90,6 +91,11 @@ MAX_ZIP_ENTRIES = 2000
 MAX_ZIP_CONTAINER_BYTES = 100 * 1024 * 1024  # file size read into memory before any ZIP parsing
 _ZIP_MAX_CD_RECORD = 2048  # generous bytes per central-directory record (46 + name + extra + comment)
 _ZIP_VERIFY_CHUNK = 1024 * 1024
+# Upper bound for rows x columns that one XLSX sheet may produce, padding included. Dense
+# real data stays far below it (the 100 MiB XML budget holds at most ~5 million cells at
+# >= 21 bytes per cell); it stops a few KB of sparse cells (e.g. A1 and XFD1048576) from
+# expanding into gigabytes of empty output or memory.
+MAX_XLSX_GRID_CELLS = 20_000_000
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -218,6 +224,33 @@ def _zip_directory_bounds(data: bytes) -> tuple[int, int] | None:
     return count, cd_size
 
 
+def _zip_part_key(name: str) -> str:
+    """Comparison key of an entry name: OPC part names are equal ignoring ASCII case, and
+    readers differ on "\\", "./", "//", a leading "/" and Unicode normalization."""
+    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    return unicodedata.normalize("NFC", "/".join(parts)).casefold()
+
+
+def _check_local_header(data: bytes, info: zipfile.ZipInfo, label: str, path: Path):
+    """zipfile trusts the central directory; streaming readers trust the local header.
+    Both must describe the same entry (method, encryption, data descriptor, CRC, sizes)."""
+    off = info.header_offset
+    if off < 0 or off + 30 > len(data) or data[off:off + 4] != b"PK\x03\x04":
+        fail(f"{label} hat inkonsistente ZIP-Metadaten ({info.filename}: lokaler Header fehlt): {path}")
+    flags, method, _, _, crc, csize, usize = struct.unpack_from("<HHHHIII", data, off + 6)
+    mismatch = method != info.compress_type or (flags ^ info.flag_bits) & 0x09
+    if not mismatch and not flags & 0x08:
+        mismatch = crc != info.CRC or any(
+            local != 0xFFFFFFFF and local != central
+            for local, central in ((csize, info.compress_size), (usize, info.file_size))
+        )
+    if mismatch:
+        fail(
+            f"{label} hat inkonsistente ZIP-Metadaten ({info.filename}: lokaler Header "
+            f"widerspricht dem Zentralverzeichnis): {path}"
+        )
+
+
 def _check_zip_safety(
     path: Path,
     label: str,
@@ -249,6 +282,12 @@ def _check_zip_safety(
                 f"{label} ueberschreitet Sicherheitslimit fuer die Central Directory "
                 f"({cd_size} > {max_entries * _ZIP_MAX_CD_RECORD} Bytes): {path}"
             )
+    # The end records can lie (count 0xFFFF without ZIP64, or a ZIP64 locator that zipfile
+    # prefers over a small 32-bit record). Every record zipfile parses starts with this
+    # signature at its own offset, so the signature count bounds them regardless. A stored
+    # inner archive may add a few matches; that only errs towards refusal.
+    if data.count(b"PK\x01\x02") > max_entries:
+        fail(f"{label} ueberschreitet Sicherheitslimit (> {max_entries} ZIP-Eintraege): {path}")
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
@@ -256,11 +295,16 @@ def _check_zip_safety(
                 fail(
                     f"{label} ueberschreitet Sicherheitslimit ({len(infos)} > {max_entries} ZIP-Eintraege): {path}"
                 )
-            names = set()
+            names: dict[str, str] = {}
             for info in infos:
-                if info.filename in names:
-                    fail(f"{label} enthaelt doppelte ZIP-Eintraege ({info.filename}): {path}")
-                names.add(info.filename)
+                key = _zip_part_key(info.filename)
+                if key in names:
+                    fail(
+                        f"{label} enthaelt doppelte oder gleichwertige ZIP-Eintraege "
+                        f"({names[key]!r} / {info.filename!r}): {path}"
+                    )
+                names[key] = info.filename
+                _check_local_header(data, info, label, path)
                 if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     # zipfile inflates bzip2/LZMA without an output bound per read call.
                     fail(
@@ -467,17 +511,21 @@ def csv_delimiter(text):
     return max(counts, key=lambda c: (counts[c], c == ","))
 
 
+# What a damaged or contradictory workbook raises inside openpyxl (missing parts, broken
+# XML, out-of-range shared-string indexes, non-numeric values, DTDs refused by defusedxml).
+_XLSX_PARSE_ERRORS = (OSError, BadZipFile, EOFError, zlib.error, KeyError, ValueError, IndexError, TypeError, SyntaxError)
+
+
 def open_workbook(path: Path, data_only: bool = True, checked: bytes | None = None):
     """Open a workbook from bytes that passed _check_zip_safety (checked now unless given)."""
     oxl = need("openpyxl")
-    from openpyxl.utils.exceptions import InvalidFileException
 
     if checked is None:
         checked = _check_zip_safety(path, "XLSX")
     try:
         return closing(oxl.load_workbook(io.BytesIO(checked), read_only=True, data_only=data_only))
-    except (OSError, BadZipFile, InvalidFileException) as exc:
-        fail(f"XLSX kann nicht geöffnet werden: {path} ({exc})")
+    except _XLSX_PARSE_ERRORS as exc:
+        fail(f"XLSX kann nicht geöffnet werden: {path} ({type(exc).__name__}: {exc})")
 
 
 def _select_worksheet(workbook, sheet: str | None):
@@ -491,22 +539,112 @@ def _select_worksheet(workbook, sheet: str | None):
     return worksheet
 
 
+def _sheet_rows(worksheet, path: Path, with_types: bool = False):
+    """Rows like ReadOnlyWorksheet.iter_rows(values_only=True), but fail-closed.
+
+    openpyxl trusts <dimension> (cells beyond it vanish), skips rows whose number repeats
+    or goes backwards and lets a repeated cell reference overwrite the earlier value.
+    This mirrors its _cells_by_row (same parser, same padding) and refuses those cases
+    instead, plus grids above MAX_XLSX_GRID_CELLS. with_types yields (value, data_type)."""
+    from openpyxl.worksheet._reader import WorkSheetParser
+
+    def bad(detail: str) -> NoReturn:
+        fail(f"XLSX-Blatt {worksheet.title!r} hat widerspruechliche Struktur: {detail}: {path}")
+
+    dim_cols, dim_rows = worksheet.max_column, worksheet.max_row  # from <dimension>, may be None
+    filler = (None, None) if with_types else None
+    grid = 0
+    previous = 0
+    try:
+        with worksheet._get_source() as source:
+            parser = WorkSheetParser(
+                source,
+                worksheet._shared_strings,
+                data_only=worksheet.parent.data_only,
+                epoch=worksheet.parent.epoch,
+                date_formats=worksheet.parent._date_formats,
+                timedelta_formats=worksheet.parent._timedelta_formats,
+            )
+            for idx, cells in parser.parse():
+                if idx <= previous:
+                    bad(f"Zeile {idx} doppelt oder nicht aufsteigend")
+                if dim_rows is not None and idx > dim_rows:
+                    bad(f"Zeile {idx} liegt ausserhalb der <dimension>-Angabe ({dim_rows} Zeilen)")
+                last = 0
+                for cell in cells:
+                    if cell["row"] != idx:
+                        bad(f"Zelle in Zeile {cell['row']} steht in Zeile {idx}")
+                    if cell["column"] <= last:
+                        bad(f"Zelle Zeile {idx}, Spalte {cell['column']} doppelt oder nicht aufsteigend")
+                    last = cell["column"]
+                if dim_cols is not None and last > dim_cols:
+                    bad(f"Spalte {last} liegt ausserhalb der <dimension>-Angabe ({dim_cols} Spalten)")
+                width = dim_cols if dim_cols is not None else last
+                for _ in range(previous + 1, idx):  # rows missing in the file
+                    grid += max(dim_cols or 0, 1)
+                    if grid > MAX_XLSX_GRID_CELLS:
+                        break
+                    yield (filler,) * (dim_cols or 0)
+                grid += max(width, 1)
+                if grid > MAX_XLSX_GRID_CELLS:
+                    fail(
+                        f"XLSX-Blatt {worksheet.title!r} ueberschreitet Sicherheitslimit "
+                        f"(> {MAX_XLSX_GRID_CELLS} Zellen inkl. Leerzellen): {path}"
+                    )
+                row = [filler] * width
+                for cell in cells:
+                    row[cell["column"] - 1] = (cell["value"], cell["data_type"]) if with_types else cell["value"]
+                previous = idx
+                yield tuple(row)
+    except _XLSX_PARSE_ERRORS as exc:
+        fail(f"XLSX-Blatt {worksheet.title!r} ist beschaedigt: {path} ({type(exc).__name__}: {exc})")
+
+
 @contextmanager
 def worksheet_rows(path: Path, sheet: str | None, checked: bytes | None = None):
     with open_workbook(path, data_only=True, checked=checked) as workbook:
         worksheet = _select_worksheet(workbook, sheet)
-        yield worksheet.iter_rows(values_only=True)
+        yield _sheet_rows(worksheet, path)
 
 
 def _validate_flat_json_record(item: object, label: str) -> dict[str, object]:
     if not isinstance(item, dict):
         fail(f"{label} muss ein Objekt sein")
-    for value in item.values():
+    for key, value in item.items():
+        if _has_surrogate(key) or (isinstance(value, str) and _has_surrogate(value)):
+            fail(f"{label} enthaelt ungueltiges Unicode (einzelnes Surrogat, z. B. \\ud800)")
         if isinstance(value, (dict, list)):
             fail(f"{label} enthaelt einen verschachtelten Zellwert")
         if isinstance(value, float) and not math.isfinite(value):
             fail(f"{label} enthaelt eine nicht endliche Zahl")
     return item
+
+
+def _has_surrogate(text: str) -> bool:
+    return any("\ud800" <= ch <= "\udfff" for ch in text)
+
+
+class _JsonFloats:
+    """parse_float hook: counts numbers whose decimal text a float cannot hold
+    (more than 17 significant digits, underflow to 0); json.loads would round silently."""
+
+    def __init__(self):
+        self.lost: list[str] = []
+
+    def __call__(self, text: str) -> float:
+        value = float(text)
+        if math.isfinite(value) and decimal.Decimal(repr(value)) != decimal.Decimal(text):
+            self.lost.append(text)
+        return value
+
+    def report(self, name: str):
+        if self.lost:
+            _emit_diagnostic(
+                "json_number_precision",
+                "warning",
+                f"{name}: {len(self.lost)} JSON-Zahl(en) sind als Gleitkommazahl nicht exakt darstellbar "
+                f"und werden gerundet (z. B. {self.lost[0][:40]} -> {float(self.lost[0])!r}).",
+            )
 
 
 def _unique_json_object(pairs):
@@ -521,12 +659,16 @@ def _unique_json_object(pairs):
 
 def read_json_records(path: Path, suffix: str) -> list[dict[str, object]]:
     if suffix == ".json":
+        floats = _JsonFloats()
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object)
+            data = json.loads(
+                path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object, parse_float=floats
+            )
         except UnicodeDecodeError:
             fail(f"{path.name}: JSON-Eingabe muss UTF-8 sein")
         except json.JSONDecodeError as exc:
             fail(f"{path.name}: fehlerhaftes JSON (Zeile {exc.lineno}, Spalte {exc.colno})")
+        floats.report(path.name)
         items = data if isinstance(data, list) else [data]
         return [
             _validate_flat_json_record(item, f"JSON: Datensatz {row_number}")
@@ -538,14 +680,16 @@ def read_json_records(path: Path, suffix: str) -> list[dict[str, object]]:
         except UnicodeDecodeError:
             fail(f"{path.name}: JSONL-Eingabe muss UTF-8 sein")
         records: list[dict[str, object]] = []
+        floats = _JsonFloats()
         for line_number, raw_line in enumerate(raw_text.splitlines(), 1):
             if not raw_line.strip():
                 continue
             try:
-                item = json.loads(raw_line, object_pairs_hook=_unique_json_object)
+                item = json.loads(raw_line, object_pairs_hook=_unique_json_object, parse_float=floats)
             except json.JSONDecodeError as exc:
                 fail(f"{path.name}: fehlerhaftes JSONL (Zeile {line_number}, Spalte {exc.colno})")
             records.append(_validate_flat_json_record(item, f"JSONL: Zeile {line_number}"))
+        floats.report(path.name)
         return records
     fail(f"kein JSON-Import fuer {suffix}")
 
@@ -630,11 +774,13 @@ def _scan_xlsx_formulas(path: Path, sheet: str | None, checked: bytes) -> tuple[
         ws_f = _select_worksheet(wb_f, sheet)
         ws_v = _select_worksheet(wb_v, sheet)
         for row_idx, (rf, rv) in enumerate(
-            zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)),
+            zip(_sheet_rows(ws_f, path, with_types=True), _sheet_rows(ws_v, path)),
             start=1,
         ):
-            for col_idx, (vf, vv) in enumerate(zip(rf, rv), start=1):
-                if isinstance(vf, str) and vf.startswith("="):
+            for col_idx, (typed, vv) in enumerate(zip(rf, rv), start=1):
+                vf, kind = typed if typed is not None else (None, None)
+                # data_type, not a leading "=": a text cell "=1+2" is no formula.
+                if kind == "f":
                     formula_count += 1
                     if vv is None:
                         uncached_count += 1
@@ -643,23 +789,41 @@ def _scan_xlsx_formulas(path: Path, sheet: str | None, checked: bytes) -> tuple[
     return formula_count, uncached_count, examples
 
 
-# A SpreadsheetML formula is an element named f (optionally prefixed). Text cannot
-# contain a raw "<", so a part without this tag holds no formula.
-_XLSX_FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?f[\s/>]")
+# A SpreadsheetML formula is an element named f, with any namespace prefix (XML name
+# characters include non-ASCII letters). Raw text cannot contain "<", so in a UTF-8 part
+# without a DTD a formula always shows up as this byte pattern. Parts the pattern cannot
+# speak for (UTF-16/32, other declared encodings, DTD entities) go to the full scan.
+_XLSX_FORMULA_TAG = re.compile(rb"<(?:[^\x00-\x20<>/!?:=\"']+:)?f[\x20\t\r\n/>]")
+_XLSX_DTD = re.compile(rb"<!(?:DOCTYPE|ENTITY)")
+_XML_ENCODING = re.compile(rb"^<\?xml[^>]*?encoding\s*=\s*[\"']([A-Za-z0-9._-]+)")
+
+
+def _xml_part_needs_full_scan(head: bytes) -> bool:
+    """True if a part may not be plain UTF-8 XML, where the byte pattern is not enough."""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in head[:4]:
+        return True  # UTF-16/UTF-32, with or without byte order mark
+    match = _XML_ENCODING.match(head.removeprefix(b"\xef\xbb\xbf"))
+    return bool(match) and match.group(1).lower() not in (b"utf-8", b"utf8")
 
 
 def _xlsx_may_contain_formulas(checked: bytes) -> bool:
-    """Cheap streaming byte scan of all parts; True if any formula element could exist."""
+    """Cheap streaming byte scan of all parts; True if any formula element could exist.
+
+    Conservative: a False never hides a formula that the full parse would read."""
     overlap = 64
     with zipfile.ZipFile(io.BytesIO(checked)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
             tail = b""
+            first = True
             with zf.open(info) as member:
                 while chunk := member.read(_ZIP_VERIFY_CHUNK):
+                    if first and _xml_part_needs_full_scan(chunk[:512]):
+                        return True
+                    first = False
                     window = tail + chunk
-                    if _XLSX_FORMULA_TAG.search(window):
+                    if _XLSX_FORMULA_TAG.search(window) or _XLSX_DTD.search(window):
                         return True
                     tail = window[-overlap:]
     return False
@@ -1010,6 +1174,8 @@ def _check_json_tabular_diagnostics(items: list[dict], keys: list[str], out_suf:
                 null_count += 1
             elif isinstance(v, int) and not isinstance(v, bool) and abs(v) > IEEE754_MAX_SAFE_INT:
                 large_int_count += 1
+            elif isinstance(v, float) and math.isfinite(v) and float(f"{v:.16g}") != v:
+                large_int_count += 1  # openpyxl writes floats as %.16g; this one needs 17 digits
     if nested_count:
         _emit_diagnostic(
             "nested_json_serialized",
@@ -1026,7 +1192,8 @@ def _check_json_tabular_diagnostics(items: list[dict], keys: list[str], out_suf:
         _emit_diagnostic(
             "xlsx_precision_loss",
             "warning",
-            f"{large_int_count} Ganzzahl(en) mit >15 Stellen koennen in Excel (IEEE-754) Praezision verlieren.",
+            f"{large_int_count} Zahl(en) (Ganzzahlen > 2^53 oder Kommazahlen mit 17 Stellen) "
+            "verlieren in XLSX/Excel (IEEE-754, 16 geschriebene Stellen) Praezision.",
         )
 
 
@@ -1042,18 +1209,32 @@ def _read_table_for_export(src: Path, suf: str, sheet, out_suf: str):
 def _write_xlsx_streaming(tmp: Path, title: str, rows_iter):
     oxl = need("openpyxl")
     from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.utils import get_column_letter
+
+    # Check every value before openpyxl opens its write-only temp file: failing in the
+    # middle of a write-only sheet leaves that file open (atexit traceback, leftover).
+    rows = [[_xlsx_cell_value(raw_val) for raw_val in row] for row in rows_iter]
+    for row_idx, row in enumerate(rows, start=1):
+        for column, value in enumerate(row, start=1):
+            if not isinstance(value, str):
+                continue
+            if len(value) > XLSX_MAX_CELL_TEXT_LENGTH:
+                coordinate = f"{get_column_letter(column)}{row_idx}"
+                fail(f"XLSX-Zelle {coordinate}: {len(value)} Zeichen (maximal {XLSX_MAX_CELL_TEXT_LENGTH})")
+            if ILLEGAL_CHARACTERS_RE.search(value):
+                coordinate = f"{get_column_letter(column)}{row_idx}"
+                fail(f"XLSX-Zelle {coordinate}: Steuerzeichen, das XLSX nicht speichern kann")
+            if _has_surrogate(value):
+                coordinate = f"{get_column_letter(column)}{row_idx}"
+                fail(f"XLSX-Zelle {coordinate}: ungueltiges Unicode (einzelnes Surrogat)")
 
     wb = oxl.Workbook(write_only=True)
     ws = wb.create_sheet(title=title.translate(XLSX_TITLE_REPLACEMENTS)[:31] or "Sheet")
     leading_zeros = 0
-    for row_idx, row in enumerate(rows_iter, start=1):
+    for row_idx, row in enumerate(rows, start=1):
         cells = []
-        for column, raw_val in enumerate(row, start=1):
-            value = _xlsx_cell_value(raw_val)
-            if isinstance(value, str) and len(value) > XLSX_MAX_CELL_TEXT_LENGTH:
-                coordinate = f"{get_column_letter(column)}{row_idx}"
-                fail(f"XLSX-Zelle {coordinate}: {len(value)} Zeichen (maximal {XLSX_MAX_CELL_TEXT_LENGTH})")
+        for value in row:
             cell = WriteOnlyCell(ws, value=value)
             if isinstance(value, str):
                 cell.data_type = "s"

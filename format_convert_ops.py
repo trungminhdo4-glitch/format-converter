@@ -299,7 +299,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                         active_sheet = ws.title
                         file_infos[0]["sheets"] = sheets
                         file_infos[0]["selected_sheet"] = active_sheet
-                        rows_iter = ws.iter_rows(values_only=True)
+                        rows_iter = fc._sheet_rows(ws, src)
                         raw_header = next(rows_iter, None)
                         header = [str(h) if h is not None else "" for h in (raw_header or [])]
                         row_count = 0
