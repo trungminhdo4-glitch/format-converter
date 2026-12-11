@@ -28,6 +28,7 @@ def _workbook(rows) -> bytes:
 
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert ws is not None
     for row in rows:
         ws.append(row)
     buf = io.BytesIO()
@@ -80,6 +81,9 @@ def _cd_only(count: int) -> bytes:
 
 
 class _Tmp(unittest.TestCase):
+    _td: tempfile.TemporaryDirectory[str]
+    tmp: Path
+
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
@@ -283,6 +287,7 @@ class FormulaFullScanTypes(_Tmp):
 
         wb = openpyxl.Workbook()
         ws = wb.active
+        assert ws is not None
         ws.append(["h"])
         ws.append(["x"])
         ws["A2"].value = "=1+2"
@@ -353,7 +358,7 @@ class SheetStructure(_Tmp):
 class CorruptWorkbookExit(_Tmp):
     """Finding 7: corrupt parts raised tracebacks (exit 1) instead of FEHLER (exit 2)."""
 
-    CASES: typing.ClassVar[dict] = {
+    CASES: typing.ClassVar[dict[str, typing.Callable[[bytes], bytes]]] = {
         "malformed_sheet_xml": lambda d: _rewrite(d, lambda b: b.replace(b"</sheetData>", b"</sheetDat>")),
         "truncated_sheet_xml": lambda d: _rewrite(d, lambda b: b[:-30]),
         "missing_workbook": lambda d: _drop(d, "xl/workbook.xml"),
