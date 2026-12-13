@@ -62,7 +62,9 @@ exit code 2 — save as "CSV UTF-8". Cell values stay text (`12,50` is not conve
 In XLSX output, strings from CSV and JSON are stored as literal text, including
 values such as `=1+2` and `#N/A`. JSON numbers remain numeric.
 An XLSX export with text longer than 32,767 characters in a cell fails with
-exit code 2 and reports the affected cell. Any existing output remains intact.
+exit code 2 and reports the affected cell. Characters are counted in UTF-16 units, as
+Excel counts them: an emoji counts twice (Excel 16 does not open a file whose cell has
+32,768 units). Any existing output remains intact.
 
 JSON input (`.json`) must be an object or an array of objects with flat cell values:
 strings, finite numbers, booleans, or `null`. JSON Lines input (`.jsonl`) parses each

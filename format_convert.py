@@ -135,7 +135,15 @@ def _capture_context(capture_errors: bool = False):
         _CAPTURE_ERRORS.reset(t_err)
 
 
-XLSX_MAX_CELL_TEXT_LENGTH = 32_767
+XLSX_MAX_CELL_TEXT_LENGTH = 32_767  # Excel's limit, counted in UTF-16 code units
+
+
+def _utf16_units(text: str) -> int:
+    """Length as Excel counts it: characters outside the BMP (emoji) take two UTF-16 units.
+    Excel 16 refuses to open a workbook whose cell exceeds 32,767 units (p26-e evidence)."""
+    return len(text) if text.isascii() else len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 
 
 def fail(msg: str) -> NoReturn:
@@ -1258,9 +1266,13 @@ def _write_xlsx_streaming(tmp: Path, title: str, rows_iter):
         for column, value in enumerate(row, start=1):
             if not isinstance(value, str):
                 continue
-            if len(value) > XLSX_MAX_CELL_TEXT_LENGTH:
+            units = _utf16_units(value)
+            if units > XLSX_MAX_CELL_TEXT_LENGTH:
                 coordinate = f"{get_column_letter(column)}{row_idx}"
-                fail(f"XLSX-Zelle {coordinate}: {len(value)} Zeichen (maximal {XLSX_MAX_CELL_TEXT_LENGTH})")
+                fail(
+                    f"XLSX-Zelle {coordinate}: {units} Zeichen in UTF-16, wie Excel zaehlt "
+                    f"(maximal {XLSX_MAX_CELL_TEXT_LENGTH}; Emoji zaehlen doppelt)"
+                )
             if ILLEGAL_CHARACTERS_RE.search(value):
                 coordinate = f"{get_column_letter(column)}{row_idx}"
                 fail(f"XLSX-Zelle {coordinate}: Steuerzeichen, das XLSX nicht speichern kann")
