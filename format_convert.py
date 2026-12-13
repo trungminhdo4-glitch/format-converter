@@ -30,6 +30,7 @@ import contextvars
 import csv
 import datetime as dt
 import decimal
+import hashlib
 import io
 import json
 import math
@@ -142,8 +143,6 @@ def _utf16_units(text: str) -> int:
     """Length as Excel counts it: characters outside the BMP (emoji) take two UTF-16 units.
     Excel 16 refuses to open a workbook whose cell exceeds 32,767 units (p26-e evidence)."""
     return len(text) if text.isascii() else len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
 
 
 def fail(msg: str) -> NoReturn:
@@ -1303,8 +1302,75 @@ def _write_xlsx_streaming(tmp: Path, title: str, rows_iter):
         )
 
 
-def convert_with_report(inputs, output, overwrite=False, sheet=None, capture_errors=False):
-    """Convert inputs to output atomically and return {'output': str, 'diagnostics': list}."""
+# Opt-in policy (--policy FILE.json). Without it behaviour is unchanged.
+POLICY_VERSION = 1
+POLICY_KEYS = frozenset({"format_convert_policy", "refuse_diagnostics", "audit_accept_outcomes"})
+POLICY_DIAGNOSTIC_CODES = frozenset({
+    "docx_layout_simplified", "html_text_extraction", "image_alpha_flattened", "image_exif_transposed",
+    "image_mixed_sizes", "json_number_precision", "leading_zeros_preserved", "legacy_encoding",
+    "nested_json_serialized", "null_flattened", "pdf_cell_truncated", "pdf_chars_replaced",
+    "xlsx_formulas_cached", "xlsx_formulas_uncached", "xlsx_precision_loss",
+})
+# Only same-value representation changes may be accepted; unexpected_loss never.
+POLICY_ACCEPTABLE_OUTCOMES = frozenset({"expected_conversion"})
+
+
+def load_policy(path) -> dict:
+    """Read and validate a policy file; any doubt ends with exit 2 (fail closed)."""
+    source = Path(path)
+    try:
+        raw = source.read_bytes()
+    except OSError as exc:
+        fail(f"Policy-Datei nicht lesbar: {source} ({exc})")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"Policy-Datei ist kein gueltiges JSON: {source} ({exc})")
+    if not isinstance(data, dict):
+        fail(f"Policy muss ein JSON-Objekt sein: {source}")
+    unknown = sorted(set(data) - POLICY_KEYS)
+    if unknown:
+        fail(f"Policy: unbekannte Schluessel {unknown} (erlaubt: {sorted(POLICY_KEYS)}): {source}")
+    if data.get("format_convert_policy") != POLICY_VERSION or isinstance(data.get("format_convert_policy"), bool):
+        fail(f"Policy: 'format_convert_policy' muss {POLICY_VERSION} sein: {source}")
+
+    def values(key: str, allowed: frozenset, hint: str) -> list[str]:
+        items = data.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            fail(f"Policy: {key} muss eine Liste von Texten sein: {source}")
+        bad = sorted(set(items) - allowed)
+        if bad:
+            fail(f"Policy: {key} enthaelt unzulaessige Werte {bad} ({hint}): {source}")
+        return sorted(set(items))
+
+    return {
+        "file": str(source),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "refuse_diagnostics": values("refuse_diagnostics", POLICY_DIAGNOSTIC_CODES, f"bekannt: {sorted(POLICY_DIAGNOSTIC_CODES)}"),
+        "audit_accept_outcomes": values(
+            "audit_accept_outcomes", POLICY_ACCEPTABLE_OUTCOMES, "nur expected_conversion; unexpected_loss wird nie akzeptiert"
+        ),
+    }
+
+
+def apply_audit_policy(report: dict, policy: dict | None) -> dict:
+    """Mark an audit whose findings are all accepted outcomes; findings stay listed."""
+    if not policy or report.get("status") == "skipped":
+        return report
+    summary = report.get("summary", {})
+    total = summary.get("total_findings", 0)
+    accepted = sum(summary.get("by_outcome", {}).get(o, 0) for o in policy["audit_accept_outcomes"])
+    report["policy"] = {**policy, "accepted_findings": accepted}
+    if report.get("status") == "findings" and total > 0 and accepted == total:
+        report["status"] = "accepted_by_policy"
+    return report
+
+
+def convert_with_report(inputs, output, overwrite=False, sheet=None, capture_errors=False, policy=None):
+    """Convert inputs to output atomically and return {'output': str, 'diagnostics': list}.
+
+    policy (from load_policy, opt-in): diagnostics listed in refuse_diagnostics end the
+    conversion with exit 2 before the target is created or replaced."""
     with _capture_context(capture_errors=capture_errors) as diagnostics:
         validated_inputs = [_validate_local_path(p, role="Eingabe", check_leaf_name=False) for p in inputs]
         out = _validate_local_path(output, role="Ziel", check_leaf_name=True)
@@ -1323,6 +1389,13 @@ def convert_with_report(inputs, output, overwrite=False, sheet=None, capture_err
             with tempfile.TemporaryDirectory(dir=out.parent) as directory:
                 tmp = Path(directory) / out.name
                 _write_conversion(validated_inputs, tmp, sheet)
+                if policy:
+                    refused = sorted({d["code"] for d in diagnostics} & set(policy["refuse_diagnostics"]))
+                    if refused:
+                        fail(
+                            f"Policy verweigert die Konvertierung wegen {', '.join(refused)} "
+                            f"({policy['file']}); Ziel bleibt unveraendert: {out}"
+                        )
                 try:
                     if overwrite:
                         tmp.replace(out)
@@ -1334,7 +1407,10 @@ def convert_with_report(inputs, output, overwrite=False, sheet=None, capture_err
                     fail(f"Ziel existiert (ohne --overwrite kein Ueberschreiben): {out}")
         except OSError as exc:
             fail(f"Dateisystemfehler bei {out}: {exc}")
-        return {"output": str(out), "diagnostics": diagnostics}
+        report = {"output": str(out), "diagnostics": diagnostics}
+        if policy:
+            report["policy"] = policy
+        return report
 
 
 def convert(inputs, output, overwrite=False, sheet=None):
@@ -1528,6 +1604,10 @@ def main(argv=None):
     )
     ap.add_argument("--port", type=int, default=8765, help="Port fuer lokale Offline-UI (--ui)")
     ap.add_argument("--open", dest="open_browser", action="store_true", help="Offline-UI im Standardbrowser oeffnen (--ui)")
+    ap.add_argument(
+        "--policy",
+        help="Optionale Policy-Datei (JSON): Warnungen verweigern, erwartete Audit-Umwandlungen akzeptieren",
+    )
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--list", action="store_true", help="Matrix als JSON zeigen")
     modes.add_argument(
@@ -1537,6 +1617,11 @@ def main(argv=None):
     modes.add_argument("--batch", action="store_true", help="Mehrere Dateien einzeln in --output-dir konvertieren")
     modes.add_argument("--ui", action="store_true", help="Lokale Offline-Weboberflaeche (127.0.0.1) starten")
     args = ap.parse_args(argv)
+    policy = None
+    if args.policy is not None:
+        if args.list or args.list_sheets or args.inspect or args.batch or args.ui:
+            fail("--policy gilt nur fuer Einzelkonvertierung (-o) und --audit")
+        policy = load_policy(args.policy)
 
     if args.list:
         print(json.dumps({"inputs": MATRIX, "refused": sorted(REFUSED),
@@ -1595,7 +1680,9 @@ def main(argv=None):
     if args.audit and not args.output:
         if len(args.inputs) != 2:
             fail("--audit ohne -o erwartet genau zwei Tabellendateien: QUELLE ZIEL")
-        audit_rep = audit_tabular(args.inputs[0], args.inputs[1], sheet=args.sheet, capture_errors=False)
+        audit_rep = apply_audit_policy(
+            audit_tabular(args.inputs[0], args.inputs[1], sheet=args.sheet, capture_errors=False), policy
+        )
         if args.as_json:
             print(json.dumps(audit_rep, ensure_ascii=False, indent=2))
         else:
@@ -1604,10 +1691,12 @@ def main(argv=None):
 
     if not args.inputs or not args.output:
         fail("EINGABE und -o AUSGABE angeben (oder --list / --inspect / --batch / --audit / --ui)")
-    report = convert_with_report(args.inputs, args.output, args.overwrite, args.sheet, capture_errors=False)
+    report = convert_with_report(args.inputs, args.output, args.overwrite, args.sheet, capture_errors=False, policy=policy)
     if args.audit:
         if len(args.inputs) == 1:
-            report["audit"] = audit_tabular(args.inputs[0], report["output"], sheet=args.sheet, capture_errors=False)
+            report["audit"] = apply_audit_policy(
+                audit_tabular(args.inputs[0], report["output"], sheet=args.sheet, capture_errors=False), policy
+            )
         else:
             import format_convert_audit
             report["audit"] = {

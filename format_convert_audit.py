@@ -528,7 +528,14 @@ def format_audit_human(report: dict) -> str:
     by_cat = summary.get("by_category", {})
     parts = [f"{k}={v}" for k, v in by_cat.items() if v]
     by_out = summary.get("by_outcome", {})
-    lines = [
+    lines = []
+    if status == "accepted_by_policy":
+        pol = report.get("policy", {})
+        lines.append(
+            f"AUDIT OK laut Policy: alle {total} Abweichung(en) sind akzeptierte "
+            f"{'/'.join(pol.get('audit_accept_outcomes', []))} ({pol.get('file', '?')})"
+        )
+    lines += [
         f"AUDIT HINWEISE ({total} Abweichung(en)): {', '.join(parts)}",
         (
             f"  unerwarteter Verlust: {by_out.get('unexpected_loss', 0)}, "

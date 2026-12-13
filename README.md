@@ -94,6 +94,26 @@ ISO-8601 strings.
 - **Images to PDF**: Automatically applies EXIF orientation (`ImageOps.exif_transpose`), flattens RGBA/LA/palette transparency onto a white background (emitting `image_alpha_flattened`), and adapts each page to portrait or landscape A4 for mixed image dimensions.
 - **Safety & atomicity**: Refuses audio, video, archives, executables, and unknown extensions with exit code 2. Existing outputs are never overwritten without `--overwrite`; missing parent directories fail cleanly without tracebacks; writes are atomic (temp + replace).
 
+## Optional policy (`--policy FILE.json`)
+
+Without `--policy` nothing changes. With it, a single conversion (`-o`) or `--audit`
+can be made stricter or a known, harmless audit result accepted:
+
+```json
+{"format_convert_policy": 1,
+ "refuse_diagnostics": ["xlsx_precision_loss", "json_number_precision"],
+ "audit_accept_outcomes": ["expected_conversion"]}
+```
+
+- `refuse_diagnostics`: these warnings end the conversion with exit code 2; no target is
+  created and an existing one stays untouched. Codes are the diagnostic codes listed by
+  the converter (for example `xlsx_precision_loss`, `null_flattened`, `xlsx_formulas_cached`).
+- `audit_accept_outcomes`: only `expected_conversion` is allowed. If every audit finding
+  has an accepted outcome, the status becomes `accepted_by_policy` and standalone
+  `--audit` exits 0; the findings stay in the report. `unexpected_loss` can never be accepted.
+- The report records the policy file and its SHA-256. Unknown keys, codes or outcomes,
+  invalid JSON and `--policy` with `--batch`, `--inspect`, `--list*` or `--ui` end with exit code 2.
+
 ## Preview, Batch & Local Offline UI
 
 - `--inspect [--to .ext] [--sheet NAME] [--preview-rows N] [--json]`: Inspects encoding, delimiter, sheets, dimensions, schema, preview rows/lines, blocking errors, and format-specific data-integrity warnings before converting.
