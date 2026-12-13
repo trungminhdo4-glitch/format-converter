@@ -81,9 +81,8 @@ class CompressionMethodTests(_Base):
             with self.subTest(method=name):
                 path = self.d / f"{name}.docx"
                 path.write_bytes(_recompress(_docx_bytes(), "word/document.xml", ct))
-                with mock.patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("inflated")):
-                    with self.assertRaises(format_convert.ConversionError) as ctx:
-                        self._check(path)
+                with mock.patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("inflated")), self.assertRaises(format_convert.ConversionError) as ctx:
+                    self._check(path)
                 self.assertIn("Kompressionsverfahren", str(ctx.exception))
 
     def test_cli_refuses_bzip2_docx_and_leaves_no_temp_files(self):
@@ -121,17 +120,15 @@ class BeforeParseLimitTests(_Base):
     def test_container_size_is_checked_before_zip_parsing(self):
         path = self.d / "big.xlsx"
         path.write_bytes(_xlsx_bytes("x"))
-        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")):
-            with self.assertRaises(format_convert.ConversionError) as ctx:
-                self._check(path, "XLSX", max_container_bytes=1000)
+        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")), self.assertRaises(format_convert.ConversionError) as ctx:
+            self._check(path, "XLSX", max_container_bytes=1000)
         self.assertIn("Sicherheitslimit", str(ctx.exception))
 
     def test_entry_count_is_checked_before_central_directory_is_parsed(self):
         path = self.d / "many.docx"
         path.write_bytes(_empty_entries_zip(50))
-        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")):
-            with self.assertRaises(format_convert.ConversionError) as ctx:
-                self._check(path, max_entries=10)
+        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")), self.assertRaises(format_convert.ConversionError) as ctx:
+            self._check(path, max_entries=10)
         self.assertIn("ZIP-Eintraege", str(ctx.exception))
 
     def test_understated_entry_count_is_bounded_by_central_directory_size(self):
@@ -140,24 +137,21 @@ class BeforeParseLimitTests(_Base):
         struct.pack_into("<HH", blob, eocd + 8, 1, 1)  # claim a single entry
         path = self.d / "lying-count.docx"
         path.write_bytes(bytes(blob))
-        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")):
-            with self.assertRaises(format_convert.ConversionError) as ctx:
-                self._check(path, max_entries=1)
+        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")), self.assertRaises(format_convert.ConversionError) as ctx:
+            self._check(path, max_entries=1)
         self.assertIn("Central Directory", str(ctx.exception))
 
     def test_zip64_end_record_is_read_for_the_entry_count(self):
         out = io.BytesIO()
-        with mock.patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1):
-            with zipfile.ZipFile(out, "w") as zf:
-                for i in range(3):
-                    zf.writestr(f"e{i}", b"x")
+        with mock.patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1), zipfile.ZipFile(out, "w") as zf:
+            for i in range(3):
+                zf.writestr(f"e{i}", b"x")
         blob = out.getvalue()
         self.assertIn(b"PK\x06\x06", blob)  # really a ZIP64 end record
         path = self.d / "zip64.docx"
         path.write_bytes(blob)
-        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")):
-            with self.assertRaises(format_convert.ConversionError):
-                self._check(path, max_entries=2)
+        with mock.patch.object(format_convert.zipfile, "ZipFile", side_effect=AssertionError("parsed")), self.assertRaises(format_convert.ConversionError):
+            self._check(path, max_entries=2)
         self._check(path, max_entries=3)  # within limits: accepted
 
     def test_honest_containers_pass(self):

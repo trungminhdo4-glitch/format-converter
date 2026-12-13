@@ -13,7 +13,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-import format_convert
 import format_convert_ui
 
 # Loopback TCP on the dev machine sometimes stalls for 10+ s (retransmits; seen with a

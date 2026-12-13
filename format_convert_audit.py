@@ -15,6 +15,7 @@ import io
 import json
 import re
 from pathlib import Path
+from typing import cast
 
 import format_convert as fc
 
@@ -23,17 +24,23 @@ AUDIT_LIMITATIONS = [
     "Compares tabular formats (.csv, .json, .xlsx) only; PDF, Markdown, and DOCX outputs are not parsed back.",
     "CSV has no native type metadata (all CSV cells are strings), so JSON/XLSX -> CSV reflects CSV's string-only representation.",
     "XLSX formula cells are compared by cached values (data_only=True), not formula expressions.",
-    "Rows and columns are matched by position, not by header name; reordered columns show as "
-    "structure_drift plus value_mismatch.",
-    "Each finding carries an outcome: unexpected_loss (value, digits, zeros, time, text or structure "
-    "changed), expected_conversion (same value in the target format's representation, e.g. number "
-    "as CSV string, null as empty cell, 1 vs 1.0). A text cell rewritten to another spelling of the "
-    "same number (\"1.10\" -> \"1.1\") is unexpected_loss, because cell text is kept as is. "
-    "intended_change is never assigned automatically: the audit cannot know user intent, so "
-    "deliberate edits appear as unexpected_loss. not_checkable marks skipped non-tabular targets.",
+    (
+        "Rows and columns are matched by position, not by header name; reordered columns show as "
+        "structure_drift plus value_mismatch."
+    ),
+    (
+        "Each finding carries an outcome: unexpected_loss (value, digits, zeros, time, text or structure "
+        "changed), expected_conversion (same value in the target format's representation, e.g. number "
+        "as CSV string, null as empty cell, 1 vs 1.0). A text cell rewritten to another spelling of the "
+        "same number (\"1.10\" -> \"1.1\") is unexpected_loss, because cell text is kept as is. "
+        "intended_change is never assigned automatically: the audit cannot know user intent, so "
+        "deliberate edits appear as unexpected_loss. not_checkable marks skipped non-tabular targets."
+    ),
     "JSON: a missing key and an explicit null both read as null, so the audit cannot tell them apart.",
-    "Status and exit code stay category-based: any finding, even expected_conversion only, gives "
-    "status 'findings' and exit 1 for standalone --audit; with -o the exit code is the conversion's.",
+    (
+        "Status and exit code stay category-based: any finding, even expected_conversion only, gives "
+        "status 'findings' and exit 1 for standalone --audit; with -o the exit code is the conversion's."
+    ),
 ]
 
 OUTCOMES = ("unexpected_loss", "expected_conversion", "intended_change", "not_checkable")
@@ -206,13 +213,16 @@ def _classify_cell_diff(src_val, dst_val) -> tuple[str, str, str] | None:
         src_stripped = src_val.strip()
         src_int = int(src_stripped)
         dst_dec = _to_decimal(dst_val)
-        if dst_dec is not None and dst_dec == decimal.Decimal(src_int):
-            if not (isinstance(dst_val, str) and dst_val.strip() == src_stripped):
-                return (
-                    "leading_zero_stripped",
-                    "error",
-                    f"Fuehrende Nullen verloren: {src_val!r} -> {dst_val!r} ({_type_name(dst_val)})",
-                )
+        if (
+            dst_dec is not None
+            and dst_dec == decimal.Decimal(src_int)
+            and not (isinstance(dst_val, str) and dst_val.strip() == src_stripped)
+        ):
+            return (
+                "leading_zero_stripped",
+                "error",
+                f"Fuehrende Nullen verloren: {src_val!r} -> {dst_val!r} ({_type_name(dst_val)})",
+            )
 
     # 3. Date / timezone shifts
     src_temp = _parse_temporal(src_val)
@@ -241,7 +251,10 @@ def _classify_cell_diff(src_val, dst_val) -> tuple[str, str, str] | None:
                     f"Zeitzone verloren oder hinzugefuegt: {_json_safe_repr(src_val)!r} -> {_json_safe_repr(dst_val)!r}",
                 )
             if stz and dtz:
-                if sobj.utcoffset() != dobj.utcoffset() or sobj != dobj:
+                # kind "datetime" guarantees datetime objects (see _parse_temporal)
+                sdt = cast(datetime.datetime, sobj)
+                ddt = cast(datetime.datetime, dobj)
+                if sdt.utcoffset() != ddt.utcoffset() or sdt != ddt:
                     return (
                         "date_timezone_shift",
                         "error",
@@ -312,20 +325,26 @@ def _classify_cell_diff(src_val, dst_val) -> tuple[str, str, str] | None:
         return None
 
     # 5. Boolean <-> String coercion
-    if isinstance(src_val, bool) and isinstance(dst_val, str):
-        if dst_val.strip().lower() == ("true" if src_val else "false"):
-            return (
-                "type_coercion",
-                "warning",
-                f"Typumwandlung: bool({src_val!r}) -> str({dst_val!r})",
-            )
-    if isinstance(src_val, str) and isinstance(dst_val, bool):
-        if src_val.strip().lower() == ("true" if dst_val else "false"):
-            return (
-                "type_coercion",
-                "warning",
-                f"Typumwandlung: str({src_val!r}) -> bool({dst_val!r})",
-            )
+    if (
+        isinstance(src_val, bool)
+        and isinstance(dst_val, str)
+        and dst_val.strip().lower() == ("true" if src_val else "false")
+    ):
+        return (
+            "type_coercion",
+            "warning",
+            f"Typumwandlung: bool({src_val!r}) -> str({dst_val!r})",
+        )
+    if (
+        isinstance(src_val, str)
+        and isinstance(dst_val, bool)
+        and src_val.strip().lower() == ("true" if dst_val else "false")
+    ):
+        return (
+            "type_coercion",
+            "warning",
+            f"Typumwandlung: str({src_val!r}) -> bool({dst_val!r})",
+        )
 
     # 6. Nested JSON (dict/list) serialized to string
     if isinstance(src_val, (dict, list)) and isinstance(dst_val, str):
@@ -511,8 +530,10 @@ def format_audit_human(report: dict) -> str:
     by_out = summary.get("by_outcome", {})
     lines = [
         f"AUDIT HINWEISE ({total} Abweichung(en)): {', '.join(parts)}",
-        f"  unerwarteter Verlust: {by_out.get('unexpected_loss', 0)}, "
-        f"erwartete Formatumwandlung: {by_out.get('expected_conversion', 0)}",
+        (
+            f"  unerwarteter Verlust: {by_out.get('unexpected_loss', 0)}, "
+            f"erwartete Formatumwandlung: {by_out.get('expected_conversion', 0)}"
+        ),
     ]
     for f in report.get("findings", [])[:15]:
         loc = f"Zeile {f['row']}, Spalte {f['column']!r}" if f["row"] > 0 else f["column"]

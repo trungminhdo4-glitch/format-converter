@@ -655,9 +655,7 @@ def _is_allowed_host_header(host_header: str | None, server_port: int) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    if port is not None and port != server_port:
-        return False
-    return True
+    return port is None or port == server_port
 
 
 def _is_allowed_origin_url(origin_url: str, server_port: int) -> bool:
@@ -710,7 +708,7 @@ def _materialize_uploads(uploads: list[dict], tmpdir: Path) -> list[Path]:
     total_decoded = 0
     for idx, item in enumerate(uploads):
         if not isinstance(item, dict):
-            raise ValueError("Ungueltiger Upload-Eintrag")
+            raise ValueError("Ungueltiger Upload-Eintrag")  # noqa: TRY004 - handlers map ValueError to HTTP 400
         raw_name = _sanitize_upload_name(item.get("name", f"file_{idx}"), idx)
         content = base64.b64decode(item.get("content_b64", ""), validate=True)
         total_decoded += len(content)
@@ -772,7 +770,9 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _check_request_security(self, *, require_same_origin: bool = False) -> bool:
-        server_port = self.server.server_address[1]
+        address = self.server.server_address
+        # AF_INET/AF_INET6 servers always have (host, port, ...) tuples; anything else matches no port.
+        server_port = address[1] if isinstance(address, tuple) else -1
         if not _is_allowed_host_header(self.headers.get("Host"), server_port):
             self._send_json(
                 HTTPStatus.FORBIDDEN,
@@ -826,7 +826,7 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
             raise ValueError("Unvollstaendiger Request-Body (Verbindung abgebrochen)")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
-            raise ValueError("JSON-Body muss ein Objekt sein")
+            raise ValueError("JSON-Body muss ein Objekt sein")  # noqa: TRY004 - handlers map ValueError to HTTP 400
         return data
 
     def do_GET(self):
@@ -868,7 +868,7 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
         except UnsupportedMediaTypeError as exc:
             self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": str(exc)})
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any malformed request body must become HTTP 400, not a crashed handler
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Ungueltige Anfrage: {exc}"})
             return
 
@@ -888,7 +888,7 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
                         paths = _materialize_uploads(body["uploads"], Path(tmp))
                     except PayloadTooLargeError as exc:
                         resp_status, resp_payload = HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - invalid upload payload must become HTTP 400
                         resp_status, resp_payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
                     else:
                         report = format_convert.inspect_inputs(
@@ -927,7 +927,7 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
                     except PayloadTooLargeError as exc:
                         resp_status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
                         resp_payload = {"status": "error", "error": str(exc)}
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - invalid upload payload must become HTTP 400
                         resp_status = HTTPStatus.BAD_REQUEST
                         resp_payload = {"status": "error", "error": str(exc)}
                     else:
@@ -1009,7 +1009,7 @@ class FormatConvertHandler(BaseHTTPRequestHandler):
                         paths = _materialize_uploads(uploads, Path(tmp))
                     except PayloadTooLargeError as exc:
                         resp_status, resp_payload = HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - invalid upload payload must become HTTP 400
                         resp_status, resp_payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
                     else:
                         try:

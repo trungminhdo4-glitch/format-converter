@@ -48,13 +48,12 @@ def run_cli(*args, cwd=None, env=None):
 def _make_zip_bomb(dest: Path, uncompressed_bytes: int, entry_name: str = "xl/worksheets/sheet1.xml"):
     """Create a tiny valid ZIP archive whose uncompressed payload exceeds uncompressed_bytes."""
     chunk = b"0" * (1024 * 1024)  # 1 MiB of zeros compresses to ~1 KB
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        with zf.open(entry_name, "w") as f:
-            remaining = uncompressed_bytes
-            while remaining > 0:
-                n = min(len(chunk), remaining)
-                f.write(chunk[:n])
-                remaining -= n
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf, zf.open(entry_name, "w") as f:
+        remaining = uncompressed_bytes
+        while remaining > 0:
+            n = min(len(chunk), remaining)
+            f.write(chunk[:n])
+            remaining -= n
 
 
 def _make_many_entries_zip(dest: Path, count: int):
@@ -240,7 +239,7 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
 
     def test_concurrent_conversions_no_temp_collisions_or_leaks(self):
         def worker(idx: int):
-            csv_text = f"ID,Name\n00{idx},User_{idx}\n".encode("utf-8")
+            csv_text = f"ID,Name\n00{idx},User_{idx}\n".encode()
             st, data = self._post_json(
                 "/api/convert",
                 {
@@ -251,9 +250,8 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
             )
             return idx, st, data
 
-        with mock.patch.object(tempfile, "tempdir", str(self.isolated_tmp)):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                results = list(pool.map(worker, range(12)))
+        with mock.patch.object(tempfile, "tempdir", str(self.isolated_tmp)), concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(worker, range(12)))
 
         for idx, st, data in results:
             self.assertEqual(st, 200, f"Worker {idx} failed: {data}")
@@ -294,7 +292,7 @@ class Phase22LocalUIConcurrencyAndCleanupTests(unittest.TestCase):
                 f"Content-Type: application/json\r\n"
                 f"Content-Length: 50000\r\n\r\n"
                 f"{{\"uploads\": [{{\"name\": \"a.csv\""
-            ).encode("utf-8")
+            ).encode()
             sock.sendall(req)
         finally:
             sock.close()

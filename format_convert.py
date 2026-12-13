@@ -40,6 +40,8 @@ import struct
 import sys
 import tempfile
 import unicodedata
+import zipfile
+import zlib
 from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from html import escape
@@ -47,8 +49,6 @@ from html.parser import HTMLParser
 from itertools import chain
 from pathlib import Path
 from typing import NoReturn
-import zipfile
-import zlib
 from zipfile import BadZipFile
 
 DEPS = {
@@ -180,7 +180,7 @@ def _validate_local_path(raw_path, role: str = "Pfad", check_leaf_name: bool = T
     # Reject UNC network paths (\\server\share, //server/share, \\?\UNC\...) to preserve offline/no-SMB guarantee.
     # Allow Windows extended-length local drive paths like \\?\C:\...
     is_ext_local = len(text) >= 7 and text.startswith("\\\\?\\") and text[4].isalpha() and text[5] == ":" and text[6] in ("\\", "/")
-    if not is_ext_local and (text.startswith("\\\\") or text.startswith("//")):
+    if not is_ext_local and text.startswith(("\\\\", "//")):
         fail(f"UNC-Netzwerkpfade sind im Offline-Modus nicht erlaubt ({role}): {text}")
 
     # Reject Windows drive-relative paths like C:foo.csv (ambiguous per-drive CWD)
@@ -192,7 +192,7 @@ def _validate_local_path(raw_path, role: str = "Pfad", check_leaf_name: bool = T
     check_parts = [p for p in path.parts if p and p not in ("\\", "/", ".", "..")]
     for idx, part in enumerate(check_parts):
         # Skip drive root like "C:\\" or "\\\\?\\C:\\"
-        if idx == 0 and (part.endswith(":\\") or part.endswith(":/") or part.startswith("\\\\?\\")):
+        if idx == 0 and (part.endswith((":\\", ":/")) or part.startswith("\\\\?\\")):
             continue
         if ":" in part:
             fail(f"Ungueltiger Doppelpunkt/NTFS-Stream im {role}: {part!r}")
@@ -449,7 +449,7 @@ def read_text_input(path, suffix):
         checked = _check_zip_safety(path, "DOCX")
         try:
             doc = docx.Document(io.BytesIO(checked))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - python-docx/lxml raise arbitrary types on damaged files; fail closed
             fail(f"DOCX kann nicht geoeffnet werden: {path} ({exc})")
         heads = []
         for p in doc.paragraphs:
@@ -539,6 +539,49 @@ def _select_worksheet(workbook, sheet: str | None):
     return worksheet
 
 
+# openpyxl release the private-API adapter below was written and tested against.
+OPENPYXL_TESTED_VERSION = "3.1.5"
+
+
+class _OpenpyxlApiDrift(Exception):
+    """openpyxl no longer offers the private parser interface _openpyxl_sheet_cells needs."""
+
+
+def _openpyxl_sheet_cells(worksheet):
+    """The only place that touches openpyxl internals (pinned by test_p26_openpyxl_boundary).
+
+    Yields (row_number, [(row, column, value, data_type), ...]) straight from openpyxl's
+    sheet parser, the same one ReadOnlyWorksheet._cells_by_row uses. The public
+    iter_rows()/values API cannot replace it: that API is what trusts <dimension> and
+    drops repeated rows/cells silently. A renamed or removed internal raises
+    _OpenpyxlApiDrift (fail closed); errors from damaged sheet data propagate unchanged."""
+    try:
+        from openpyxl.worksheet._reader import WorkSheetParser
+
+        workbook = worksheet.parent
+        open_source = worksheet._get_source
+        parser_args = {
+            "data_only": workbook.data_only,
+            "epoch": workbook.epoch,
+            "date_formats": workbook._date_formats,
+            "timedelta_formats": workbook._timedelta_formats,
+        }
+        shared_strings = worksheet._shared_strings
+    except (ImportError, AttributeError) as exc:
+        raise _OpenpyxlApiDrift(f"{type(exc).__name__}: {exc}") from exc
+    with open_source() as source:
+        try:
+            parser = WorkSheetParser(source, shared_strings, **parser_args)
+            rows = parser.parse
+        except (TypeError, AttributeError) as exc:
+            raise _OpenpyxlApiDrift(f"WorkSheetParser: {type(exc).__name__}: {exc}") from exc
+        for idx, cells in rows():
+            try:
+                yield idx, [(c["row"], c["column"], c["value"], c["data_type"]) for c in cells]
+            except (KeyError, TypeError) as exc:
+                raise _OpenpyxlApiDrift(f"Zellformat: {type(exc).__name__}: {exc}") from exc
+
+
 def _sheet_rows(worksheet, path: Path, with_types: bool = False):
     """Rows like ReadOnlyWorksheet.iter_rows(values_only=True), but fail-closed.
 
@@ -546,7 +589,6 @@ def _sheet_rows(worksheet, path: Path, with_types: bool = False):
     or goes backwards and lets a repeated cell reference overwrite the earlier value.
     This mirrors its _cells_by_row (same parser, same padding) and refuses those cases
     instead, plus grids above MAX_XLSX_GRID_CELLS. with_types yields (value, data_type)."""
-    from openpyxl.worksheet._reader import WorkSheetParser
 
     def bad(detail: str) -> NoReturn:
         fail(f"XLSX-Blatt {worksheet.title!r} hat widerspruechliche Struktur: {detail}: {path}")
@@ -556,46 +598,43 @@ def _sheet_rows(worksheet, path: Path, with_types: bool = False):
     grid = 0
     previous = 0
     try:
-        with worksheet._get_source() as source:
-            parser = WorkSheetParser(
-                source,
-                worksheet._shared_strings,
-                data_only=worksheet.parent.data_only,
-                epoch=worksheet.parent.epoch,
-                date_formats=worksheet.parent._date_formats,
-                timedelta_formats=worksheet.parent._timedelta_formats,
-            )
-            for idx, cells in parser.parse():
-                if idx <= previous:
-                    bad(f"Zeile {idx} doppelt oder nicht aufsteigend")
-                if dim_rows is not None and idx > dim_rows:
-                    bad(f"Zeile {idx} liegt ausserhalb der <dimension>-Angabe ({dim_rows} Zeilen)")
-                last = 0
-                for cell in cells:
-                    if cell["row"] != idx:
-                        bad(f"Zelle in Zeile {cell['row']} steht in Zeile {idx}")
-                    if cell["column"] <= last:
-                        bad(f"Zelle Zeile {idx}, Spalte {cell['column']} doppelt oder nicht aufsteigend")
-                    last = cell["column"]
-                if dim_cols is not None and last > dim_cols:
-                    bad(f"Spalte {last} liegt ausserhalb der <dimension>-Angabe ({dim_cols} Spalten)")
-                width = dim_cols if dim_cols is not None else last
-                for _ in range(previous + 1, idx):  # rows missing in the file
-                    grid += max(dim_cols or 0, 1)
-                    if grid > MAX_XLSX_GRID_CELLS:
-                        break
-                    yield (filler,) * (dim_cols or 0)
-                grid += max(width, 1)
+        for idx, cells in _openpyxl_sheet_cells(worksheet):
+            if idx <= previous:
+                bad(f"Zeile {idx} doppelt oder nicht aufsteigend")
+            if dim_rows is not None and idx > dim_rows:
+                bad(f"Zeile {idx} liegt ausserhalb der <dimension>-Angabe ({dim_rows} Zeilen)")
+            last = 0
+            for cell_row, column, _value, _kind in cells:
+                if cell_row != idx:
+                    bad(f"Zelle in Zeile {cell_row} steht in Zeile {idx}")
+                if column <= last:
+                    bad(f"Zelle Zeile {idx}, Spalte {column} doppelt oder nicht aufsteigend")
+                last = column
+            if dim_cols is not None and last > dim_cols:
+                bad(f"Spalte {last} liegt ausserhalb der <dimension>-Angabe ({dim_cols} Spalten)")
+            width = dim_cols if dim_cols is not None else last
+            for _ in range(previous + 1, idx):  # rows missing in the file
+                grid += max(dim_cols or 0, 1)
                 if grid > MAX_XLSX_GRID_CELLS:
-                    fail(
-                        f"XLSX-Blatt {worksheet.title!r} ueberschreitet Sicherheitslimit "
-                        f"(> {MAX_XLSX_GRID_CELLS} Zellen inkl. Leerzellen): {path}"
-                    )
-                row = [filler] * width
-                for cell in cells:
-                    row[cell["column"] - 1] = (cell["value"], cell["data_type"]) if with_types else cell["value"]
-                previous = idx
-                yield tuple(row)
+                    break
+                yield (filler,) * (dim_cols or 0)
+            grid += max(width, 1)
+            if grid > MAX_XLSX_GRID_CELLS:
+                fail(
+                    f"XLSX-Blatt {worksheet.title!r} ueberschreitet Sicherheitslimit "
+                    f"(> {MAX_XLSX_GRID_CELLS} Zellen inkl. Leerzellen): {path}"
+                )
+            row = [filler] * width
+            for _row, column, value, kind in cells:
+                row[column - 1] = (value, kind) if with_types else value
+            previous = idx
+            yield tuple(row)
+    except _OpenpyxlApiDrift as exc:
+        version = getattr(need("openpyxl"), "__version__", "?")
+        fail(
+            f"XLSX kann mit openpyxl {version} nicht sicher gelesen werden: die interne Parser-Schnittstelle "
+            f"fehlt oder hat sich geaendert ({exc}). Getestet mit openpyxl {OPENPYXL_TESTED_VERSION}: {path}"
+        )
     except _XLSX_PARSE_ERRORS as exc:
         fail(f"XLSX-Blatt {worksheet.title!r} ist beschaedigt: {path} ({type(exc).__name__}: {exc})")
 
@@ -1314,7 +1353,7 @@ def _write_conversion(inputs, tmp: Path, sheet):
                     source.seek(0)
                     with tmp.open("wb") as destination:
                         shutil.copyfileobj(source, destination)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - pypdf raises arbitrary types on damaged PDFs; fail closed
                 fail(f"PDF kann nicht gelesen werden: {srcs[0]} ({exc})")
             return
         writer = pypdf.PdfWriter()
@@ -1322,7 +1361,7 @@ def _write_conversion(inputs, tmp: Path, sheet):
             try:
                 for page in pypdf.PdfReader(str(s)).pages:
                     writer.add_page(page)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - pypdf raises arbitrary types on damaged PDFs; fail closed
                 fail(f"PDF kann nicht gelesen werden: {s} ({exc})")
         with tmp.open("wb") as f:
             writer.write(f)
@@ -1448,7 +1487,11 @@ def _utf8_streams():
     """JSON is UTF-8 (RFC 8259); Windows pipes default to the ANSI code page."""
     for stream in (sys.stdout, sys.stderr):
         try:
-            if not stream.isatty() and (stream.encoding or "").lower().replace("-", "") != "utf8":
+            if (
+                isinstance(stream, io.TextIOWrapper)
+                and not stream.isatty()
+                and (stream.encoding or "").lower().replace("-", "") != "utf8"
+            ):
                 stream.reconfigure(encoding="utf-8")
         except (AttributeError, OSError, ValueError):
             pass

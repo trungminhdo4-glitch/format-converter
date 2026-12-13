@@ -162,7 +162,7 @@ def inspect_inputs(inputs, target_format=None, sheet=None, preview_rows=5):
                         pages = pypdf.PdfReader(str(s)).get_num_pages()
                         file_infos[idx]["page_count"] = pages
                         total_pages += pages
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - pypdf raises arbitrary types on damaged PDFs; report, never crash
                         blocking_errors.append(f"PDF kann nicht gelesen werden: {s} ({exc})")
                 preview = {"type": "pdf", "total_pages": total_pages, "file_count": len(srcs)}
         except fc.ConversionError as exc:
@@ -519,9 +519,11 @@ def format_inspect_human(report: dict) -> str:
 
 def format_batch_human(summary: dict) -> str:
     lines = [
-        f"Batch -> {summary['output_dir']} ({summary['target_format']}): "
-        f"{summary['succeeded']}/{summary['total']} OK, {summary['failed']} Fehler, "
-        f"{summary['warnings_count']} Warnung(en)"
+        (
+            f"Batch -> {summary['output_dir']} ({summary['target_format']}): "
+            f"{summary['succeeded']}/{summary['total']} OK, {summary['failed']} Fehler, "
+            f"{summary['warnings_count']} Warnung(en)"
+        )
     ]
     for r in summary["results"]:
         if r["status"] == "ok":

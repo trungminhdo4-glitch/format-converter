@@ -10,9 +10,9 @@ import tempfile
 import threading
 import tomllib
 import unittest
-from unittest import mock
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import format_convert
 import format_convert_ui
@@ -417,7 +417,7 @@ class Phase21EndToEndWorkflowsTests(unittest.TestCase):
 
     def test_workflow6_table_encodings_utf8_bom_cp1252_latin1(self):
         encodings = [
-            ("utf8.csv", "PLZ;Ort\n01067;Köln\n".encode("utf-8"), "Köln", False),
+            ("utf8.csv", "PLZ;Ort\n01067;Köln\n".encode(), "Köln", False),
             ("utf8bom.csv", "\ufeffPLZ;Ort\n01067;München\n".encode("utf-8"), "München", False),
             ("cp1252.csv", "PLZ;Ort\n01067;12,50 €\n".encode("cp1252"), "12,50 €", True),
             ("latin1.csv", b"PLZ;Ort\n01067;A\x81B\n", "A\x81B", True),
