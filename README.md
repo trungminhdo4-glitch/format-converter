@@ -142,6 +142,17 @@ overwritten without `--overwrite`. Writes are atomic (temp + replace).
 Measured versions: Python 3.12, reportlab 5.0.1, openpyxl 3.1.5,
 python-docx 1.2.0, Pillow 12.3.0, pypdf 6.20.1. No network access.
 
+Tested combination (2026-12-13): Python 3.12.10 on Windows 11 with exactly the versions
+above (plus lxml 6.1.3, et_xmlfile 2.0.0, defusedxml 0.7.1 present). Other Python versions
+allowed by `requires-python >=3.11` and other dependency versions allowed by the lower
+bounds in `pyproject.toml` are untested.
+
+The fail-closed XLSX row reader needs openpyxl's private sheet parser (the public
+`iter_rows()` API trusts `<dimension>` and drops repeated rows or cells silently). All
+private access is in one adapter, `_openpyxl_sheet_cells`. If an openpyxl release renames
+or removes it, XLSX input ends with exit code 2 and a message naming the installed and the
+tested openpyxl version, never with silently changed data.
+
 ## Tests
 
 ```bash
