@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "format-converter"
+version = "0.2.0"
+description = "Offline, fail-closed file format converter with CLI and local loopback web UI"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "reportlab>=4.0",
+    "openpyxl>=3.1",
+    "python-docx>=1.1",
+    "Pillow>=10.0",
+    "pypdf>=5.0",
+]
+
+[project.scripts]
+format-convert = "format_convert:main"
+format-convert-ui = "format_convert_ui:main"
+
+[tool.setuptools]
+py-modules = ["format_convert", "format_convert_ops", "format_convert_ui", "format_convert_audit"]
