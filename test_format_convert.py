@@ -981,6 +981,33 @@ class TabularJsonAndImageMergeTests(unittest.TestCase):
         self.assertEqual(p_mixed.returncode, 2, p_mixed.stderr)
         self.assertIn("Mehrere Eingaben", p_mixed.stderr)
 
+    def test_need_reports_real_pip_package_names(self):
+        import builtins
+        import format_convert as fc
+
+        real_import = builtins.__import__
+        for mod, expected_pkg in (
+            ("reportlab", "reportlab"),
+            ("openpyxl", "openpyxl"),
+            ("docx", "python-docx"),
+            ("PIL", "Pillow"),
+            ("pypdf", "pypdf"),
+        ):
+            def blocked_import(name, *args, _mod=mod, **kwargs):
+                if name == _mod:
+                    raise ImportError(f"simulated missing {_mod}")
+                return real_import(name, *args, **kwargs)
+
+            with self.subTest(mod=mod):
+                with fc._capture_context(capture_errors=True):
+                    builtins.__import__ = blocked_import
+                    try:
+                        with self.assertRaises(fc.ConversionError) as ctx:
+                            fc.need(mod)
+                    finally:
+                        builtins.__import__ = real_import
+                self.assertIn(f"pip install {expected_pkg}", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

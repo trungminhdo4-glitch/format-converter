@@ -156,7 +156,7 @@ def need(mod):
     try:
         return __import__(mod)
     except ImportError:
-        pkg = next((p for p, m in DEPS.items() if m[1] == mod), mod)
+        pkg = next((m[0] for m in DEPS.values() if m[1] == mod), mod)
         fail(f"Abhaengigkeit fehlt: {pkg} (pip install {pkg})")
 
 
