@@ -417,10 +417,19 @@ class _TextExtractor(HTMLParser):
     def __init__(self):
         super().__init__()
         self.parts = []
+        self.in_code = False  # inside <script>/<style>; neither can contain other elements
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.in_code = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.in_code = False
 
     def handle_data(self, data):
         text = data.strip()
-        if text:
+        if text and not self.in_code:
             self.parts.append(text)
 
 

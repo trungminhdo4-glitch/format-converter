@@ -352,6 +352,17 @@ class FormatConvertTests(unittest.TestCase):
         self.assertIn("Hi", content)
         self.assertIn("A & B", content)
 
+    def test_html_scripts_and_styles_are_not_text(self):
+        src = self.d / "page.html"
+        src.write_text(
+            "<head><style>p{color:red}</style><SCRIPT>var x = '<p>code</p>';</SCRIPT></head>"
+            "<body><p>Vorher</p><script type='module'>run()</script><p>Nachher</p></body>",
+            encoding="utf-8",
+        )
+        txt = self.d / "page.txt"
+        self.assertEqual(run(str(src), "-o", str(txt)).returncode, 0)
+        self.assertEqual(txt.read_text(encoding="utf-8").split(), ["Vorher", "Nachher"])
+
     def test_html_and_htm_to_docx(self):
         from docx import Document
 
