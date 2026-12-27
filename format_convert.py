@@ -413,24 +413,48 @@ def _decode_text_bytes(raw: bytes, filename: str, allow_latin1: bool = True) -> 
     fail(f"{filename}: Zeichenkodierung weder UTF-8 noch Windows-1252/Latin-1")
 
 
+# Tags inside a line of text. Every other tag starts a new line.
+_HTML_INLINE = frozenset(
+    "a abbr acronym b bdi bdo big cite code data del dfn em font i img ins kbd label mark q s samp script "
+    "small span strike strong style sub sup time tt u var wbr".split()
+)
+
+
 class _TextExtractor(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.parts = []
+        self.lines = [""]
         self.in_code = False  # inside <script>/<style>; neither can contain other elements
+        self.pre = 0
+
+    def _break(self, tag):
+        if tag not in _HTML_INLINE:
+            self.lines.append("")
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
             self.in_code = True
+        self.pre += tag == "pre"
+        self._break(tag)
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
             self.in_code = False
+        self.pre = max(0, self.pre - (tag == "pre"))
+        self._break(tag)
 
     def handle_data(self, data):
-        text = data.strip()
-        if text and not self.in_code:
-            self.parts.append(text)
+        if self.in_code:
+            return
+        if not self.pre:
+            data = re.sub(r"[ \t\r\n\f]+", " ", data)
+            if self.lines[-1].endswith(" "):
+                data = data.lstrip(" ")
+        self.lines[-1] += data
+
+    def text(self):
+        self.close()  # the parser holds back text after the last tag until it is closed
+        return "\n".join(t for t in (line.strip(" \t\r\n\f") for line in self.lines) if t)
 
 
 def read_text_input(path, suffix):
@@ -453,13 +477,13 @@ def read_text_input(path, suffix):
                 f"HTML-Datei {path.name} als {enc} erkannt und nach UTF-8 konvertiert.",
             )
         parser = _TextExtractor()
-        parser.feed(text)
+        parser.feed(text.replace("\r\n", "\n").replace("\r", "\n"))
         _emit_diagnostic(
             "html_text_extraction",
             "info",
             "HTML-Konvertierung extrahiert nur Textinhalte; Layout, Styles und Skripte werden nicht uebernommen.",
         )
-        return "\n".join(parser.parts)
+        return parser.text()
     if suffix == ".docx":
         docx = need("docx")
         checked = _check_zip_safety(path, "DOCX")
