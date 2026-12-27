@@ -381,6 +381,12 @@ class FormatConvertTests(unittest.TestCase):
                 self.assertEqual(run(str(src), "-o", str(txt)).returncode, 0)
                 self.assertEqual(txt.read_text(encoding="utf-8").strip(), expected)
 
+    def test_crlf_text_keeps_single_line_ends(self):
+        src, out = self.d / "crlf.txt", self.d / "crlf.md"
+        src.write_bytes(b"a\r\nb\r\n")
+        self.assertEqual(run(str(src), "-o", str(out)).returncode, 0)
+        self.assertEqual(out.read_bytes().replace(b"\r\n", b"\n"), b"a\nb\n")
+
     def test_html_and_htm_to_docx(self):
         from docx import Document
 

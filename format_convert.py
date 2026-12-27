@@ -457,6 +457,11 @@ class _TextExtractor(HTMLParser):
         return "\n".join(t for t in (line.strip(" \t\r\n\f") for line in self.lines) if t)
 
 
+def _unix_newlines(text):
+    # Writing in text mode turns \n into the line end of the system; a kept \r would be doubled on Windows.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_text_input(path, suffix):
     path = Path(path)
     if suffix in (".md", ".txt"):
@@ -467,7 +472,7 @@ def read_text_input(path, suffix):
                 "info",
                 f"Textdatei {path.name} als {enc} erkannt und nach UTF-8 konvertiert.",
             )
-        return text
+        return _unix_newlines(text)
     if suffix in (".html", ".htm"):
         text, enc = _decode_text_bytes(path.read_bytes(), path.name)
         if enc in ("cp1252", "latin-1"):
@@ -477,7 +482,7 @@ def read_text_input(path, suffix):
                 f"HTML-Datei {path.name} als {enc} erkannt und nach UTF-8 konvertiert.",
             )
         parser = _TextExtractor()
-        parser.feed(text.replace("\r\n", "\n").replace("\r", "\n"))
+        parser.feed(_unix_newlines(text))
         _emit_diagnostic(
             "html_text_extraction",
             "info",
