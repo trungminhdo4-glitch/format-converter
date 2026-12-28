@@ -352,6 +352,41 @@ class FormatConvertTests(unittest.TestCase):
         self.assertIn("Hi", content)
         self.assertIn("A & B", content)
 
+    def test_html_scripts_and_styles_are_not_text(self):
+        src = self.d / "page.html"
+        src.write_text(
+            "<head><style>p{color:red}</style><SCRIPT>var x = '<p>code</p>';</SCRIPT></head>"
+            "<body><p>Vorher</p><script type='module'>run()</script><p>Nachher</p></body>",
+            encoding="utf-8",
+        )
+        txt = self.d / "page.txt"
+        self.assertEqual(run(str(src), "-o", str(txt)).returncode, 0)
+        self.assertEqual(txt.read_text(encoding="utf-8").split(), ["Vorher", "Nachher"])
+
+    def test_html_inline_tags_do_not_split_lines(self):
+        cases = {
+            "<p>Hallo <b>Welt</b>!</p><p>Neu</p>": "Hallo Welt!\nNeu",
+            "<p>Zeile\n   im   Quelltext</p>": "Zeile im Quelltext",
+            "a<br>b<ul><li>c</li><li><a href='x'>d</a>e</li></ul>": "a\nb\nc\nde",
+            "<table><tr><td>1</td><td>2</td></tr></table>": "1\n2",
+            "<pre>x\n  y</pre>z": "x\n  y\nz",
+            "<p>H<sub>2</sub>O<!-- c --> ist<script>f()</script> nass</p>": "H2O ist nass",
+            "<p>10&nbsp;km</p>": "10\u00a0km",
+            "<p>A</p>AT&T": "A\nAT&T",  # the parser holds back a trailing & until it is closed
+        }
+        for i, (html, expected) in enumerate(cases.items()):
+            with self.subTest(html=html):
+                src, txt = self.d / f"inline{i}.html", self.d / f"inline{i}.txt"
+                src.write_text(html, encoding="utf-8")
+                self.assertEqual(run(str(src), "-o", str(txt)).returncode, 0)
+                self.assertEqual(txt.read_text(encoding="utf-8").strip(), expected)
+
+    def test_crlf_text_keeps_single_line_ends(self):
+        src, out = self.d / "crlf.txt", self.d / "crlf.md"
+        src.write_bytes(b"a\r\nb\r\n")
+        self.assertEqual(run(str(src), "-o", str(out)).returncode, 0)
+        self.assertEqual(out.read_bytes().replace(b"\r\n", b"\n"), b"a\nb\n")
+
     def test_html_and_htm_to_docx(self):
         from docx import Document
 
