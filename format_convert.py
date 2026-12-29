@@ -1355,7 +1355,9 @@ POLICY_ACCEPTABLE_OUTCOMES = frozenset({"expected_conversion"})
 
 def load_policy(path) -> dict:
     """Read and validate a policy file; any doubt ends with exit 2 (fail closed)."""
-    source = Path(path)
+    source = _validate_local_path(path, role="Policy", check_leaf_name=False)
+    if source.is_dir():
+        fail(f"Policy-Pfad ist ein Verzeichnis: {source}")
     try:
         raw = source.read_bytes()
     except OSError as exc:
@@ -1670,7 +1672,7 @@ def main(argv=None):
     if args.list_sheets:
         if len(args.inputs) != 1 or args.output is not None or args.sheet is not None or args.overwrite:
             ap.error("--list-sheets erwartet genau eine XLSX-Datei ohne Konvertierungsoptionen")
-        source = Path(args.inputs[0])
+        source = _validate_local_path(args.inputs[0], role="Eingabe", check_leaf_name=False)
         if source.suffix.lower() != ".xlsx":
             ap.error("--list-sheets erwartet eine XLSX-Datei")
         with open_workbook(source) as workbook:
@@ -1678,6 +1680,8 @@ def main(argv=None):
         return 0
 
     if args.ui:
+        if not (1 <= args.port <= 65535):
+            fail(f"--port muss zwischen 1 und 65535 liegen (erhalten: {args.port})")
         import format_convert_ui
         format_convert_ui.serve(port=args.port, open_browser=args.open_browser)
         return 0
@@ -1685,6 +1689,8 @@ def main(argv=None):
     if args.inspect:
         if not args.inputs:
             fail("--inspect benoetigt mindestens eine Eingabedatei")
+        if args.preview_rows < 0:
+            fail(f"--preview-rows muss >= 0 sein (erhalten: {args.preview_rows})")
         target_fmt = args.target_format or (Path(args.output).suffix if args.output else None)
         report = inspect_inputs(args.inputs, target_format=target_fmt, sheet=args.sheet, preview_rows=args.preview_rows)
         if args.as_json:
